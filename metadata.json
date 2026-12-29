@@ -1,0 +1,6 @@
+{
+  "name": "MR Connect",
+  "description": "Consent-based personal remote device connectivity and screen sharing app with Google Sign-In, live permission dashboard, expiring pairing codes, WebRTC signaling, diagnostics, and AI connection analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

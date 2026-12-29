@@ -1,0 +1,209 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated MR Connect account owner profile.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the account owner." },
+        "displayName": { "type": "string", "description": "Google account display name." },
+        "email": { "type": "string", "description": "Google account email address (PII, owner-only read)." },
+        "photoUrl": { "type": "string", "description": "Optional Google profile photo URL." },
+        "lastSeenAt": { "type": "string", "format": "date-time", "description": "Last active timestamp via FieldValue.serverTimestamp()." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable creation timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "RegisteredDevice": {
+      "title": "RegisteredDevice",
+      "description": "Personal Android device registered under the authenticated owner account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "deviceName": { "type": "string", "description": "User-friendly device name." },
+        "manufacturer": { "type": "string", "description": "Hardware manufacturer." },
+        "model": { "type": "string", "description": "Device model string." },
+        "androidVersion": { "type": "string", "description": "Android release version string." },
+        "sdkInt": { "type": "integer", "description": "Android API level integer." },
+        "appVersion": { "type": "string", "description": "Installed MR Connect version name." },
+        "role": { "type": "string", "enum": ["HOST", "VIEWER", "DUAL"], "description": "Primary device connectivity role." },
+        "status": { "type": "string", "enum": ["ONLINE", "SHARING", "OFFLINE"], "description": "Real-time device state." },
+        "sharingActive": { "type": "boolean", "description": "Whether MediaProjection sharing is actively running." },
+        "capabilities": { "type": "array", "description": "Bounded list of capability strings." },
+        "lastHeartbeatAt": { "type": "string", "format": "date-time", "description": "Last heartbeat via FieldValue.serverTimestamp()." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable registration timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "deviceName", "manufacturer", "model", "androidVersion", "sdkInt", "appVersion", "role", "status", "sharingActive", "capabilities", "lastHeartbeatAt", "createdAt", "updatedAt"]
+    },
+    "PairingCode": {
+      "title": "PairingCode",
+      "description": "Expiring 6-digit one-time pairing code issued by a host device.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "hostDeviceId": { "type": "string", "description": "Unique ID of the host device sharing its screen." },
+        "hostDeviceName": { "type": "string", "description": "Display name of the host device." },
+        "code": { "type": "string", "description": "6-digit numeric pairing code." },
+        "status": { "type": "string", "enum": ["ACTIVE", "CLAIMED", "REVOKED", "EXPIRED"], "description": "Pairing code lifecycle state." },
+        "claimedByDeviceId": { "type": "string", "description": "Optional viewer device ID that claimed this code." },
+        "claimedByDeviceName": { "type": "string", "description": "Optional viewer device name that claimed this code." },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "Expiration timestamp." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "hostDeviceId", "hostDeviceName", "code", "status", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "ScreenSession": {
+      "title": "ScreenSession",
+      "description": "Consent-based screen sharing session and WebRTC/LAN signaling metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "hostDeviceId": { "type": "string", "description": "Host device ID sharing the screen." },
+        "hostDeviceName": { "type": "string", "description": "Host device display name." },
+        "viewerDeviceId": { "type": "string", "description": "Optional viewer device ID." },
+        "viewerDeviceName": { "type": "string", "description": "Optional viewer device display name." },
+        "pairingCode": { "type": "string", "description": "Optional 6-digit pairing code used to link devices." },
+        "status": { "type": "string", "enum": ["REQUESTED", "APPROVED", "STREAMING", "DENIED", "ENDED", "REVOKED"], "description": "Session state machine value." },
+        "resolution": { "type": "string", "description": "Target/actual stream resolution label." },
+        "targetFps": { "type": "integer", "description": "Target frames per second." },
+        "actualFps": { "type": "integer", "description": "Measured frames per second." },
+        "bitrateKbps": { "type": "integer", "description": "Measured video bitrate in kbps." },
+        "latencyMs": { "type": "integer", "description": "Measured RTT network latency in milliseconds." },
+        "connectionQuality": { "type": "string", "enum": ["EXCELLENT", "GOOD", "FAIR", "POOR", "IDLE"], "description": "Computed link quality." },
+        "transportMode": { "type": "string", "enum": ["CLOUD_RELAY", "LAN_STREAM", "WEBRTC_SIGNALING", "LOCAL_CAPTURE"], "description": "Active stream transport path. CLOUD_RELAY works across any two different networks automatically." },
+        "hostEndpoint": { "type": "string", "description": "Optional direct LAN host:port endpoint for frame streaming." },
+        "sessionTokenHash": { "type": "string", "description": "SHA-256 hash of ephemeral session token (never plaintext)." },
+        "signalingOfferSdp": { "type": "string", "description": "Optional WebRTC SDP offer payload." },
+        "signalingAnswerSdp": { "type": "string", "description": "Optional WebRTC SDP answer payload." },
+        "startedAt": { "type": "string", "format": "date-time", "description": "Optional start timestamp." },
+        "endedAt": { "type": "string", "format": "date-time", "description": "Optional end timestamp." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "hostDeviceId", "hostDeviceName", "status", "resolution", "targetFps", "actualFps", "bitrateKbps", "latencyMs", "connectionQuality", "transportMode", "sessionTokenHash", "createdAt", "updatedAt"]
+    },
+    "IceCandidateRecord": {
+      "title": "IceCandidateRecord",
+      "description": "WebRTC ICE candidate exchanged inside a session.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "senderDeviceId": { "type": "string", "description": "Device ID that emitted the candidate." },
+        "sdpMid": { "type": "string", "description": "SDP media stream identifier." },
+        "sdpMLineIndex": { "type": "integer", "description": "SDP media line index." },
+        "candidate": { "type": "string", "description": "ICE candidate string." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "senderDeviceId", "sdpMid", "sdpMLineIndex", "candidate", "createdAt"]
+    },
+    "RelayedFrame": {
+      "title": "RelayedFrame",
+      "description": "Latest downscaled JPEG screen frame relayed through Firestore so Host and Viewer work across different networks (4G/5G/Wi-Fi) without manual host endpoint setup.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "hostDeviceId": { "type": "string", "description": "Host device ID publishing this frame." },
+        "frameSeq": { "type": "integer", "description": "Monotonic frame sequence number." },
+        "resolution": { "type": "string", "description": "Encoded frame dimensions label (e.g., 360x640)." },
+        "jpegBase64": { "type": "string", "description": "Base64-encoded compressed JPEG frame bytes (strictly capped under 500 KB)." },
+        "byteSize": { "type": "integer", "description": "Raw JPEG byte length." },
+        "width": { "type": "integer", "description": "Frame pixel width." },
+        "height": { "type": "integer", "description": "Frame pixel height." },
+        "capturedAtMs": { "type": "integer", "description": "Host capture epoch timestamp in milliseconds." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Relay upload timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "hostDeviceId", "frameSeq", "resolution", "jpegBase64", "byteSize", "width", "height", "capturedAtMs", "updatedAt"]
+    },
+    "ConnectionAuditLog": {
+      "title": "ConnectionAuditLog",
+      "description": "Sanitized cloud audit event log (no passwords, tokens, or screen content).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "deviceId": { "type": "string", "description": "Device ID emitting the event." },
+        "sessionId": { "type": "string", "description": "Optional associated session ID." },
+        "eventType": { "type": "string", "description": "Machine-readable event category." },
+        "severity": { "type": "string", "enum": ["INFO", "WARNING", "ERROR", "SECURITY"], "description": "Event severity." },
+        "message": { "type": "string", "description": "Sanitized human-readable description." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "deviceId", "eventType", "severity", "message", "createdAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Synced MR Connect user preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "preferredQuality": { "type": "string", "enum": ["P480", "P720", "P1080"], "description": "Default stream resolution." },
+        "targetFps": { "type": "integer", "description": "Default stream frame rate." },
+        "matrixRainEnabled": { "type": "boolean", "description": "Enable/disable Matrix background rain." },
+        "animationMode": { "type": "string", "enum": ["HIGH", "BALANCED", "ECO", "OFF"], "description": "Animation intensity tier." },
+        "themePreset": { "type": "string", "enum": ["MATRIX_EMERALD", "CYBER_CYAN", "STEALTH_AMBER", "ULTRA_OLED"], "description": "Visual accent preset." },
+        "notificationsEnabled": { "type": "boolean", "description": "User notification preference." },
+        "autoReconnectEnabled": { "type": "boolean", "description": "Auto-reconnect preference on transient drops." },
+        "audioSharingEnabled": { "type": "boolean", "description": "Optional microphone/audio sharing toggle." },
+        "diagnosticsOverlayEnabled": { "type": "boolean", "description": "Show live telemetry badge during viewing." },
+        "strictPairingOnly": { "type": "boolean", "description": "Optional flag requiring explicit 6-digit pairing before viewer auto-attaches." },
+        "customDeviceName": { "type": "string", "description": "Optional user-assigned custom device label." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "preferredQuality", "targetFps", "matrixRainEnabled", "animationMode", "themePreset", "notificationsEnabled", "autoReconnectEnabled", "audioSharingEnabled", "diagnosticsOverlayEnabled", "createdAt", "updatedAt"]
+    },
+    "ViewerPresence": {
+      "title": "ViewerPresence",
+      "description": "Lightweight heartbeat presence entry tracking active Cloud Relay viewers inside a session.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "viewerDeviceId": { "type": "string", "description": "Active viewer device ID." },
+        "viewerDeviceName": { "type": "string", "description": "Display name of the active viewer device." },
+        "transportMode": { "type": "string", "enum": ["CLOUD_RELAY", "LAN_STREAM"], "description": "Transport mode used by the viewer." },
+        "lastSeenAt": { "type": "string", "format": "date-time", "description": "Heartbeat timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "viewerDeviceId", "viewerDeviceName", "transportMode", "lastSeenAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Owner profile document strictly scoped to request.auth.uid == userId."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "RegisteredDevice" },
+      "description": "Registered personal devices belonging to the authenticated owner."
+    },
+    "/users/{userId}/pairingCodes/{codeId}": {
+      "schema": { "$ref": "PairingCode" },
+      "description": "Expiring 6-digit one-time pairing codes scoped strictly to the authenticated owner."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "ScreenSession" },
+      "description": "Consent-based screen sharing sessions and signaling metadata."
+    },
+    "/users/{userId}/sessions/{sessionId}/iceCandidates/{candidateId}": {
+      "schema": { "$ref": "IceCandidateRecord" },
+      "description": "WebRTC ICE candidates for a specific session."
+    },
+    "/users/{userId}/sessions/{sessionId}/frames/{frameId}": {
+      "schema": { "$ref": "RelayedFrame" },
+      "description": "Latest relayed screen frame (document ID strictly 'latest') for cross-network streaming without manual IP setup."
+    },
+    "/users/{userId}/sessions/{sessionId}/viewers/{viewerId}": {
+      "schema": { "$ref": "ViewerPresence" },
+      "description": "Active Cloud Relay viewer presence documents scoped strictly to the authenticated owner."
+    },
+    "/users/{userId}/connectionLogs/{logId}": {
+      "schema": { "$ref": "ConnectionAuditLog" },
+      "description": "Sanitized connection and pairing audit logs."
+    },
+    "/users/{userId}/settings/{settingsId}": {
+      "schema": { "$ref": "UserSettings" },
+      "description": "Synced MR Connect user preferences (document ID: preferences)."
+    }
+  }
+}
