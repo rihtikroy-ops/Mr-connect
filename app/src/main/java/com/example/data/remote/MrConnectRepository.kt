@@ -1030,6 +1030,38 @@ class MrConnectRepository(
         }
     }
 
+    suspend fun publishIceCandidate(
+        sessionId: String,
+        senderDeviceId: String,
+        sdpMid: String,
+        sdpMLineIndex: Int,
+        candidate: String
+    ): Result<Unit> {
+        var path = "users/unauthenticated/sessions/$sessionId/iceCandidates"
+        return try {
+            val uid = requireUserId()
+            val candidateId = "ice-" + UUID.randomUUID().toString().replace("-", "").take(16)
+            val iceRef = userDoc(uid).collection("sessions").document(sessionId)
+                .collection("iceCandidates").document(candidateId)
+            path = iceRef.path
+            val payload = mapOf(
+                "userId" to uid,
+                "senderDeviceId" to senderDeviceId.take(128),
+                "sdpMid" to sdpMid.take(64),
+                "sdpMLineIndex" to sdpMLineIndex.toLong().coerceIn(0L, 32L),
+                "candidate" to candidate.take(2048),
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+            iceRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
     fun observeIceCandidates(sessionId: String): Flow<List<IceCandidateRecord>> = flow {
         val uid = requireUserId()
         val path = "users/$uid/sessions/$sessionId/iceCandidates"
@@ -1155,6 +1187,7 @@ class MrConnectRepository(
             val sessionsSnap = sessionsQuery.limit(100).get().await()
             for (doc in sessionsSnap.documents) {
                 refsToDelete += doc.reference.collection("frames").document("latest")
+                refsToDelete += doc.reference.collection("annotations").document("live")
                 refsToDelete += doc.reference
                 prunedPrimaryDocs++
             }
@@ -1201,5 +1234,75 @@ class MrConnectRepository(
             handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
+    }
+
+    // --- Live AR Laser Pointer & Drawing Annotations ---
+
+    suspend fun publishArAnnotations(
+        sessionId: String,
+        senderDeviceId: String,
+        payloadJson: String
+    ): Result<Unit> {
+        var path = "users/unauthenticated/sessions/$sessionId/annotations/live"
+        return try {
+            val uid = requireUserId()
+            val ref = userDoc(uid)
+                .collection("sessions")
+                .document(sessionId)
+                .collection("annotations")
+                .document("live")
+            path = ref.path
+            val payload = mapOf(
+                "userId" to uid,
+                "senderDeviceId" to senderDeviceId.take(128),
+                "payloadJson" to payloadJson.take(24_000),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            ref.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearArAnnotations(sessionId: String): Result<Unit> {
+        var path = "users/unauthenticated/sessions/$sessionId/annotations/live"
+        return try {
+            val uid = requireUserId()
+            val ref = userDoc(uid)
+                .collection("sessions")
+                .document(sessionId)
+                .collection("annotations")
+                .document("live")
+            path = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeArAnnotations(sessionId: String): Flow<com.example.streaming.ArAnnotationPayload> = flow {
+        val uid = requireUserId()
+        val path = "users/$uid/sessions/$sessionId/annotations/live"
+        emitAll(
+            userDoc(uid)
+                .collection("sessions")
+                .document(sessionId)
+                .collection("annotations")
+                .document("live")
+                .snapshots()
+                .map { snap ->
+                    if (!snap.exists()) com.example.streaming.ArAnnotationPayload()
+                    else com.example.streaming.ArAnnotationCodec.decode(snap.getString("payloadJson"))
+                }
+                .logFirestoreErrors(uid, OperationType.GET, path)
+        )
     }
 }

@@ -27,6 +27,7 @@ private const val MAGIC_HEADER_V2 = 0x4D524332 // "MRC2"
 private const val FRAME_TYPE_JPEG = 1
 private const val FRAME_TYPE_HEARTBEAT = 2
 private const val FRAME_TYPE_AUDIO = 3
+private const val FRAME_TYPE_H264 = 4
 private const val MAX_FRAME_BYTES = 2 * 1024 * 1024 + 64
 private const val MAX_AUDIO_BYTES = 64 * 1024 + 64
 private const val AUDIO_SAMPLE_RATE = 16_000
@@ -81,6 +82,7 @@ class LanFrameClient {
 
         val socket = Socket()
         var audioTrack: AudioTrack? = null
+        var h264Decoder: H264VideoDecoder? = null
         val connectedAt = System.currentTimeMillis()
         try {
             socket.connect(InetSocketAddress(host, port), 6_000)
@@ -250,6 +252,7 @@ class LanFrameClient {
                                     receivingAudio = receivingAudio,
                                     viewerAudioMuted = audioMuted,
                                     transportModeLabel = "LAN TURBO · AES-256-GCM",
+                                    codecLabel = "JPEG",
                                     endpoint = endpoint,
                                     sessionId = sessionId,
                                     remoteBitmap = bitmap,
@@ -260,6 +263,85 @@ class LanFrameClient {
                                     connectedAtMs = connectedAt,
                                     quality = quality,
                                     statusMessage = "Live AES-256-GCM encrypted LAN Turbo stream"
+                                )
+                            )
+                        }
+                    }
+
+                    FRAME_TYPE_H264 -> {
+                        val seq = input.readLong()
+                        val frameTimestamp = input.readLong()
+                        val iv = ByteArray(LanFrameCipher.IV_BYTES)
+                        input.readFully(iv)
+                        val length = input.readInt()
+                        if (length <= 4 || length > MAX_FRAME_BYTES) {
+                            throw IllegalStateException("H.264 packet length out of bounds: $length")
+                        }
+                        val ciphertext = ByteArray(length)
+                        input.readFully(ciphertext)
+                        if (seq <= highestSeq) {
+                            continue
+                        }
+                        highestSeq = seq
+
+                        val packed = cipher.decrypt(FRAME_TYPE_H264, seq, frameTimestamp, iv, ciphertext)
+                        if (packed.size <= 4) continue
+                        val w = ((packed[0].toInt() and 0xFF) shl 8) or (packed[1].toInt() and 0xFF)
+                        val h = ((packed[2].toInt() and 0xFF) shl 8) or (packed[3].toInt() and 0xFF)
+                        if (w !in 64..4096 || h !in 64..4096) continue
+                        val nalu = packed.copyOfRange(4, packed.size)
+
+                        if (h264Decoder == null || h264Decoder?.width != w || h264Decoder?.height != h) {
+                            h264Decoder?.release()
+                            h264Decoder = H264VideoDecoder(w, h)
+                        }
+                        val bitmap = h264Decoder?.decodeFrame(nalu)
+                        val now = System.currentTimeMillis()
+                        if (now - lastAudioSeenMs > 3_500L) {
+                            receivingAudio = false
+                        }
+                        frameCountWindow++
+                        bytesWindow += length
+                        val estDelta = (now - frameTimestamp).toInt()
+                        if (estDelta in 1..2000 && measuredLatencyMs == 0) {
+                            measuredLatencyMs = estDelta
+                        }
+                        val elapsed = now - windowStartMs
+                        if (elapsed >= 1_000L) {
+                            measuredFps = ((frameCountWindow * 1000L) / elapsed).toInt()
+                            bitrateKbps = (((bytesWindow * 8L) / 1000L) * 1000L / elapsed).toInt()
+                            frameCountWindow = 0
+                            bytesWindow = 0L
+                            windowStartMs = now
+                            lastPingMs = now
+                            output.writeByte(FRAME_TYPE_HEARTBEAT)
+                            output.flush()
+                        }
+                        val quality = when {
+                            measuredLatencyMs in 1..60 && measuredFps >= 18 -> ConnectionQuality.EXCELLENT
+                            measuredLatencyMs in 1..140 && measuredFps >= 10 -> ConnectionQuality.GOOD
+                            measuredLatencyMs in 1..300 -> ConnectionQuality.FAIR
+                            else -> ConnectionQuality.POOR
+                        }
+                        if (bitmap != null) {
+                            emit(
+                                ViewerRuntimeState(
+                                    connected = true,
+                                    isEncryptedLan = true,
+                                    receivingAudio = receivingAudio,
+                                    viewerAudioMuted = audioMuted,
+                                    transportModeLabel = "LAN TURBO · H.264 HW",
+                                    codecLabel = "H.264 HW",
+                                    endpoint = endpoint,
+                                    sessionId = sessionId,
+                                    remoteBitmap = bitmap,
+                                    resolutionLabel = "${bitmap.width}×${bitmap.height}",
+                                    measuredFps = measuredFps,
+                                    bitrateKbps = bitrateKbps,
+                                    latencyMs = measuredLatencyMs,
+                                    connectedAtMs = connectedAt,
+                                    quality = quality,
+                                    statusMessage = "Live Hardware H.264 AES-256-GCM LAN stream"
                                 )
                             )
                         }
@@ -289,6 +371,7 @@ class LanFrameClient {
                 )
             )
         } finally {
+            runCatching { h264Decoder?.release() }
             runCatching {
                 audioTrack?.stop()
                 audioTrack?.release()

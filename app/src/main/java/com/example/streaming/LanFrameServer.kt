@@ -21,6 +21,7 @@ private const val MAGIC_HEADER_V2 = 0x4D524332 // "MRC2" (AES-256-GCM encrypted)
 private const val FRAME_TYPE_JPEG = 1
 private const val FRAME_TYPE_HEARTBEAT = 2
 private const val FRAME_TYPE_AUDIO = 3
+private const val FRAME_TYPE_H264 = 4
 private const val MAX_FRAME_BYTES = 2 * 1024 * 1024 // 2 MB cap
 private const val MAX_AUDIO_BYTES = 64 * 1024
 
@@ -166,6 +167,24 @@ class LanFrameServer(
         val seq = seqGenerator.incrementAndGet()
         for (client in clients) {
             if (!sendEncryptedPacket(client, FRAME_TYPE_JPEG, seq, timestampMs, jpegBytes)) {
+                clients.remove(client)
+                runCatching { client.socket.close() }
+                onViewerCountChanged(clients.size)
+            }
+        }
+    }
+
+    fun broadcastH264Frame(naluBytes: ByteArray, width: Int, height: Int, timestampMs: Long) {
+        if (!running.get() || clients.isEmpty() || naluBytes.isEmpty() || naluBytes.size + 4 > MAX_FRAME_BYTES) return
+        val packed = ByteArray(4 + naluBytes.size)
+        packed[0] = ((width ushr 8) and 0xFF).toByte()
+        packed[1] = (width and 0xFF).toByte()
+        packed[2] = ((height ushr 8) and 0xFF).toByte()
+        packed[3] = (height and 0xFF).toByte()
+        System.arraycopy(naluBytes, 0, packed, 4, naluBytes.size)
+        val seq = seqGenerator.incrementAndGet()
+        for (client in clients) {
+            if (!sendEncryptedPacket(client, FRAME_TYPE_H264, seq, timestampMs, packed)) {
                 clients.remove(client)
                 runCatching { client.socket.close() }
                 onViewerCountChanged(clients.size)

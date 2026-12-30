@@ -53,6 +53,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -93,6 +95,7 @@ import com.example.ui.MrConnectViewModel
 import com.example.ui.components.DropletInfoButton
 import com.example.ui.components.GlassStatusPill
 import com.example.ui.components.LiquidGlassCard
+import com.example.ui.components.MatrixGlyphStyle
 import com.example.ui.theme.AnimationMode
 import com.example.ui.theme.LocalGlassPalette
 import com.example.ui.theme.StatusError
@@ -128,6 +131,10 @@ fun SettingsScreen(
     var renameInput by remember { mutableStateOf("") }
     var showPinDialog by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
+    var showTurnDialog by remember { mutableStateOf(false) }
+    var turnUrlInput by remember(prefs.turnUrl) { mutableStateOf(prefs.turnUrl) }
+    var turnUserInput by remember(prefs.turnUsername) { mutableStateOf(prefs.turnUsername) }
+    var turnPassInput by remember { mutableStateOf("") }
     var showAboutDetails by remember { mutableStateOf(false) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -416,9 +423,47 @@ fun SettingsScreen(
                 SettingToggleRow("Live Diagnostics Overlay", "Show RTT, FPS, and resolution on viewer", prefs.diagnosticsOverlay) {
                     viewModel.setDiagnosticsOverlay(it)
                 }
+                SettingToggleRow("Hardware H.264 Codec (MediaCodec)", "Low-data 60fps AVC encoding on LAN (falls back to JPEG if unsupported)", prefs.hardwareCodecEnabled) {
+                    viewModel.setHardwareCodecEnabled(it)
+                }
+                SettingToggleRow("Adaptive Bitrate (ABR) Auto-Scaler", "Automatically scales resolution, FPS, and bitrate when network shifts", prefs.adaptiveBitrateEnabled) {
+                    viewModel.setAdaptiveBitrateEnabled(it)
+                }
+                Spacer(Modifier.height(8.dp))
+                val webRtcDiag by viewModel.webRtcDiagnostics.collectAsStateWithLifecycle()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { viewModel.probeStunConnectivity() },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).testTag("probe_stun_button")
+                    ) {
+                        Text("Probe STUN NAT", style = MaterialTheme.typography.labelSmall)
+                    }
+                    OutlinedButton(
+                        onClick = { showTurnDialog = true },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).testTag("configure_turn_button")
+                    ) {
+                        Text(
+                            if (prefs.turnUrl.isBlank()) "Configure TURN" else "TURN Ready",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+                webRtcDiag.publicMappedEndpoint?.let { mapped ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "STUN Reflexive Endpoint: $mapped • ICE: ${webRtcDiag.iceConnectionState}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StatusSuccess
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Transport note: Cross-network live video uses encrypted Firestore Cloud Relay + SDP/ICE signaling. Direct LAN Turbo uses AES-256-GCM (MRC2). Native libwebrtc H.264/TURN media engine is not bundled.",
+                    text = "Transport note: Cross-network live video uses Cloud Relay + libwebrtc SDP/ICE/STUN/TURN negotiation. Direct LAN Turbo uses AES-256-GCM (MRC2) with Hardware H.264 & JPEG fallback.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -454,6 +499,27 @@ fun SettingsScreen(
                 SettingToggleRow("Matrix Background Rain", "Pauses automatically when app is backgrounded", prefs.matrixRainEnabled) {
                     viewModel.setMatrixRainEnabled(it)
                 }
+                SettingToggleRow("3D Gyroscope Liquid Parallax", "Subtle 3D glass tilt & light refraction via motion sensor", prefs.gyroParallaxEnabled) {
+                    viewModel.setGyroParallaxEnabled(it)
+                }
+                SettingToggleRow(
+                    title = "AGSL GPU Fluid Glass Shaders",
+                    subtitle = if (com.example.ui.components.FluidGlassShaderSpec.isAgslSupported()) {
+                        "Android 13+ GPU RuntimeShader fluid waves & liquid caustics active"
+                    } else {
+                        "Uses GPU gradient fallback on Android < 13"
+                    },
+                    checked = prefs.agslShadersEnabled
+                ) {
+                    viewModel.setAgslShadersEnabled(it)
+                }
+                SettingToggleRow(
+                    title = "Sync Haptic Pulse Waveforms",
+                    subtitle = "Distinct tactile pulses on pairing verify, stream lock, laser & alerts",
+                    checked = prefs.hapticsEnabled
+                ) {
+                    viewModel.setHapticsEnabled(it)
+                }
                 Spacer(Modifier.height(6.dp))
                 Text("Animation Performance", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -465,6 +531,43 @@ fun SettingsScreen(
                         )
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                Text("Matrix Glyph Set", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MatrixGlyphStyle.entries.forEach { style ->
+                        FilterChip(
+                            selected = prefs.matrixGlyphStyle == style,
+                            onClick = { viewModel.setMatrixGlyphStyle(style) },
+                            label = { Text(style.label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.testTag("matrix_glyph_${style.name}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                val speedLabel = String.format(java.util.Locale.US, "%.1fx", prefs.matrixSpeedMultiplier)
+                Text("Rain Fall Speed ($speedLabel)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Slider(
+                    value = prefs.matrixSpeedMultiplier,
+                    onValueChange = { viewModel.setMatrixSpeedMultiplier(it) },
+                    valueRange = 0.5f..2.0f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = palette.accent,
+                        activeTrackColor = palette.accent
+                    ),
+                    modifier = Modifier.testTag("matrix_speed_slider")
+                )
+                val densityLabel = String.format(java.util.Locale.US, "%.1fx", prefs.matrixDensityMultiplier)
+                Text("Column Density ($densityLabel)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Slider(
+                    value = prefs.matrixDensityMultiplier,
+                    onValueChange = { viewModel.setMatrixDensityMultiplier(it) },
+                    valueRange = 0.5f..1.5f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = palette.accentSecondary,
+                        activeTrackColor = palette.accentSecondary
+                    ),
+                    modifier = Modifier.testTag("matrix_density_slider")
+                )
             }
         }
 
@@ -839,6 +942,74 @@ fun SettingsScreen(
                         ) { Text("Disable PIN", color = StatusError) }
                     }
                     TextButton(onClick = { showPinDialog = false }) { Text("Cancel") }
+                }
+            }
+        )
+    }
+
+    if (showTurnDialog) {
+        AlertDialog(
+            onDismissRequest = { showTurnDialog = false },
+            containerColor = Color(0xFF0A1410),
+            title = { Text("Configure WebRTC TURN Relay") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Optional: Enter your own coturn/metered TURN server for direct WebRTC NAT relay. Password is stored encrypted inside Android Keystore.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = turnUrlInput,
+                        onValueChange = { turnUrlInput = it.take(240) },
+                        label = { Text("TURN URI (e.g. turn:host:3478)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("turn_url_input")
+                    )
+                    OutlinedTextField(
+                        value = turnUserInput,
+                        onValueChange = { turnUserInput = it.take(120) },
+                        label = { Text("TURN Username") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("turn_user_input")
+                    )
+                    OutlinedTextField(
+                        value = turnPassInput,
+                        onValueChange = { turnPassInput = it.take(120) },
+                        label = { Text("TURN Credential (optional update)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("turn_pass_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.saveTurnServerConfig(turnUrlInput, turnUserInput, turnPassInput)
+                        turnPassInput = ""
+                        showTurnDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black)
+                ) { Text("Save TURN") }
+            },
+            dismissButton = {
+                Row {
+                    if (prefs.turnUrl.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                viewModel.saveTurnServerConfig("", "", "")
+                                turnUrlInput = ""
+                                turnUserInput = ""
+                                turnPassInput = ""
+                                showTurnDialog = false
+                            }
+                        ) { Text("Clear", color = StatusError) }
+                    }
+                    TextButton(onClick = { showTurnDialog = false }) { Text("Cancel") }
                 }
             }
         )

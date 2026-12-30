@@ -5,12 +5,15 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.LauncherIconPreset
 import com.example.data.model.StreamQualityPreset
 import com.example.data.model.safeEnum
+import com.example.ui.components.MatrixGlyphStyle
+import com.example.ui.components.MatrixStudioMath
 import com.example.ui.theme.AnimationMode
 import com.example.ui.theme.ThemePreset
 import kotlinx.coroutines.flow.Flow
@@ -34,7 +37,17 @@ data class LocalAppPreferences(
     val customDeviceName: String = "",
     val appLockEnabled: Boolean = false,
     val launcherIconPreset: LauncherIconPreset = LauncherIconPreset.EMERALD,
-    val customBadgeUri: String? = null
+    val customBadgeUri: String? = null,
+    val hardwareCodecEnabled: Boolean = true,
+    val turnUrl: String = "",
+    val turnUsername: String = "",
+    val adaptiveBitrateEnabled: Boolean = true,
+    val gyroParallaxEnabled: Boolean = true,
+    val matrixGlyphStyle: MatrixGlyphStyle = MatrixGlyphStyle.CLASSIC_KATAKANA,
+    val matrixSpeedMultiplier: Float = 1.0f,
+    val matrixDensityMultiplier: Float = 1.0f,
+    val agslShadersEnabled: Boolean = true,
+    val hapticsEnabled: Boolean = true
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -53,6 +66,16 @@ class PreferencesRepository(private val context: Context) {
         val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
         val LAUNCHER_ICON = stringPreferencesKey("launcher_icon_preset")
         val CUSTOM_BADGE_URI = stringPreferencesKey("custom_badge_uri")
+        val HARDWARE_CODEC = booleanPreferencesKey("hardware_codec_enabled")
+        val TURN_URL = stringPreferencesKey("turn_server_url")
+        val TURN_USERNAME = stringPreferencesKey("turn_server_username")
+        val ADAPTIVE_BITRATE = booleanPreferencesKey("adaptive_bitrate_enabled")
+        val GYRO_PARALLAX = booleanPreferencesKey("gyro_parallax_enabled")
+        val MATRIX_GLYPH_STYLE = stringPreferencesKey("matrix_glyph_style")
+        val MATRIX_SPEED_MULT = floatPreferencesKey("matrix_speed_mult")
+        val MATRIX_DENSITY_MULT = floatPreferencesKey("matrix_density_mult")
+        val AGSL_SHADERS = booleanPreferencesKey("agsl_shaders_enabled")
+        val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
     }
 
     val preferences: Flow<LocalAppPreferences> = context.mrConnectDataStore.data.map { prefs ->
@@ -70,7 +93,17 @@ class PreferencesRepository(private val context: Context) {
             customDeviceName = prefs[Keys.CUSTOM_DEVICE_NAME] ?: "",
             appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
             launcherIconPreset = safeEnum(prefs[Keys.LAUNCHER_ICON], LauncherIconPreset.EMERALD),
-            customBadgeUri = prefs[Keys.CUSTOM_BADGE_URI]
+            customBadgeUri = prefs[Keys.CUSTOM_BADGE_URI],
+            hardwareCodecEnabled = prefs[Keys.HARDWARE_CODEC] ?: true,
+            turnUrl = prefs[Keys.TURN_URL] ?: "",
+            turnUsername = prefs[Keys.TURN_USERNAME] ?: "",
+            adaptiveBitrateEnabled = prefs[Keys.ADAPTIVE_BITRATE] ?: true,
+            gyroParallaxEnabled = prefs[Keys.GYRO_PARALLAX] ?: true,
+            matrixGlyphStyle = safeEnum(prefs[Keys.MATRIX_GLYPH_STYLE], MatrixGlyphStyle.CLASSIC_KATAKANA),
+            matrixSpeedMultiplier = MatrixStudioMath.clampSpeed(prefs[Keys.MATRIX_SPEED_MULT] ?: 1.0f),
+            matrixDensityMultiplier = MatrixStudioMath.clampDensity(prefs[Keys.MATRIX_DENSITY_MULT] ?: 1.0f),
+            agslShadersEnabled = prefs[Keys.AGSL_SHADERS] ?: true,
+            hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true
         )
     }
 
@@ -131,5 +164,48 @@ class PreferencesRepository(private val context: Context) {
             if (uri.isNullOrBlank()) it.remove(Keys.CUSTOM_BADGE_URI)
             else it[Keys.CUSTOM_BADGE_URI] = uri
         }
+    }
+
+    suspend fun setHardwareCodecEnabled(enabled: Boolean) {
+        context.mrConnectDataStore.edit { it[Keys.HARDWARE_CODEC] = enabled }
+    }
+
+    suspend fun setTurnConfig(url: String, username: String) {
+        context.mrConnectDataStore.edit {
+            it[Keys.TURN_URL] = url.trim().take(240)
+            it[Keys.TURN_USERNAME] = username.trim().take(120)
+        }
+    }
+
+    suspend fun setAdaptiveBitrateEnabled(enabled: Boolean) {
+        context.mrConnectDataStore.edit { it[Keys.ADAPTIVE_BITRATE] = enabled }
+    }
+
+    suspend fun setGyroParallaxEnabled(enabled: Boolean) {
+        context.mrConnectDataStore.edit { it[Keys.GYRO_PARALLAX] = enabled }
+    }
+
+    suspend fun setMatrixGlyphStyle(style: MatrixGlyphStyle) {
+        context.mrConnectDataStore.edit { it[Keys.MATRIX_GLYPH_STYLE] = style.name }
+    }
+
+    suspend fun setMatrixSpeedMultiplier(multiplier: Float) {
+        context.mrConnectDataStore.edit {
+            it[Keys.MATRIX_SPEED_MULT] = MatrixStudioMath.clampSpeed(multiplier)
+        }
+    }
+
+    suspend fun setMatrixDensityMultiplier(multiplier: Float) {
+        context.mrConnectDataStore.edit {
+            it[Keys.MATRIX_DENSITY_MULT] = MatrixStudioMath.clampDensity(multiplier)
+        }
+    }
+
+    suspend fun setAgslShadersEnabled(enabled: Boolean) {
+        context.mrConnectDataStore.edit { it[Keys.AGSL_SHADERS] = enabled }
+    }
+
+    suspend fun setHapticsEnabled(enabled: Boolean) {
+        context.mrConnectDataStore.edit { it[Keys.HAPTICS_ENABLED] = enabled }
     }
 }

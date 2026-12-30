@@ -107,19 +107,18 @@ object FeatureInfoCatalog {
 
     val pairingCode = FeatureInfoSpec(
         id = "pairing_code",
-        title = "One-Time Expiring Pairing Code",
-        whatItDoes = "Generates a cryptographically random 6-digit pairing code that expires automatically after 5 minutes to link two personally owned devices.",
-        howToUse = "Generate a code on the Give Access device, then enter it on your Take Access device while signed into the same Google account. Tap Revoke to invalidate immediately.",
-        requiredPermissions = "Authenticated session and active network.",
-        securityImplications = "Codes are single-use, rate-limited against repeated guessing, and verified server-side via Firestore rules. Never share your pairing code with untrusted people.",
-        whenDisabled = "New pairing requests using expired or revoked codes are rejected immediately.",
-        simpleNote = "6-digit code ek security OTP jaisa hai jo 5 minute mein expire ho jata hai. Isse aap explicitly request bhej kar Host phone se permission lete ho.",
+        title = "OTP, NFC & Encrypted QR Pairing",
+        whatItDoes = "Generates a cryptographically random 6-digit pairing code alongside an HMAC-SHA256 signed QR code (and NFC NDEF envelope) valid for 5 minutes.",
+        howToUse = "Generate a code on Give Access, then either scan the Encrypted QR with 'Scan QR', hold an NFC NDEF handshake near Take Access, or type the 6 digits manually.",
+        requiredPermissions = "Authenticated session + active network (optional CAMERA only when scanning QR; optional NFC).",
+        securityImplications = "Codes are single-use, rate-limited, and QR/NFC envelopes carry a 16-byte HMAC-SHA256 signature tied to your Google UID so tampered or expired codes fail immediately.",
+        whenDisabled = "Expired, tampered, or revoked codes/handshakes are rejected automatically.",
+        simpleNote = "Ab 6-digit code type karne ke sath-sath Give Access mein encrypted QR code bhi dikhega — Take Access se 'Scan QR' dabao ya NFC tap karo aur instant verify ho jayega!",
         stepByStepGuide = listOf(
             "Step 1: Give Access device mein 'Generate 6-Digit Code' dabao.",
-            "Step 2: Screen par dikhne wala 6-digit number note/copy karo.",
-            "Step 3: Take Access device mein woh code enter karo aur 'Send Connection Request' dabao.",
-            "Step 4: Give Access device par orange 'Incoming Connection Request' card aayega — 'Approve' dabao!",
-            "Step 5: Agar galti se code ban gaya ho toh 'Revoke' daba kar turant cancel kar do."
+            "Step 2: Screen par 6-digit OTP + HMAC-SHA256 Encrypted QR code dikhega.",
+            "Step 3: Take Access phone mein 'Scan QR' (CameraX) dabao, NFC tap karo, ya 6 digits manually enter karo.",
+            "Step 4: Give Access phone par orange request card mein 'Approve' dabao."
         )
     )
 
@@ -284,16 +283,17 @@ object FeatureInfoCatalog {
 
     val matrixAnimation = FeatureInfoSpec(
         id = "matrix_animation",
-        title = "Matrix Rain & Glass Controls",
-        whatItDoes = "Controls the lightweight falling terminal background animation and performance tier to balance visual polish against battery life.",
-        howToUse = "Choose High, Balanced, Eco, or Off. The animation automatically pauses whenever the app leaves the foreground.",
-        requiredPermissions = "None.",
-        securityImplications = "Purely cosmetic rendering; zero network or sensor access.",
-        whenDisabled = "A static deep-obsidian radial gradient replaces the falling character animation for maximum battery savings.",
-        simpleNote = "Background mein girne wali Matrix rain ko speed kam ya OFF kar sakte ho taaki purane phone pe smooth chale aur battery bache.",
+        title = "Matrix Studio, AGSL Shaders, Parallax & Haptics",
+        whatItDoes = "Customizes Matrix glyph alphabets (Katakana, Binary, Devanagari, Hex), fall speed and density sliders, Android 13+ AGSL RuntimeShader fluid glass caustics, 3D gyroscope card tilt, and haptic pulse waveforms.",
+        howToUse = "Open Settings > Appearance & Matrix Rain to pick glyph sets, tune sliders, toggle AGSL GPU shaders, 3D Gyroscope parallax, and haptic feedback.",
+        requiredPermissions = "VIBRATE (normal install-time permission for tactile waveforms); zero camera or location access.",
+        securityImplications = "All rendering and sensor math stays strictly on-device with automatic lifecycle pause when backgrounded.",
+        whenDisabled = "Falls back cleanly to lightweight static gradients with minimal battery impact.",
+        simpleNote = "Yahan se aap Katakana / Devanagari / Binary Matrix glyphs, rain speed, density sliders, AGSL fluid glass shaders, 3D tilt parallax aur tactile haptic pulses customize kar sakte ho.",
         stepByStepGuide = listOf(
-            "Step 1: Settings > Appearance & Matrix Rain mein jao.",
-            "Step 2: Battery bachane ke liye 'Eco' ya 'Off' select karo."
+            "Step 1: Settings > Appearance & Matrix Rain kholo.",
+            "Step 2: Apna pasandida Matrix Glyph Set aur Speed/Density slider set karo.",
+            "Step 3: Android 13+ phones par AGSL GPU Fluid Glass Shaders aur 3D Parallax toggle ON rakho."
         )
     )
 
@@ -314,16 +314,16 @@ object FeatureInfoCatalog {
 
     val signalingTransport = FeatureInfoSpec(
         id = "signaling_transport",
-        title = "Pairing & Transport Modes (Cloud Relay + LAN)",
-        whatItDoes = "Supports two transport modes: (1) Automatic Cloud Relay via Firestore — works on ANY two different networks with zero IP/port setup; and (2) Optional Direct LAN Turbo — ultra-fast 24–60 FPS streaming when both phones share the same Wi-Fi.",
-        howToUse = "For different networks (5G + Wi-Fi, different cities), just use Cloud Relay automatically. Only expand Direct LAN Turbo when both phones are on the same Wi-Fi.",
+        title = "H.264 MediaCodec, WebRTC, ABR & mDNS",
+        whatItDoes = "Combines cross-network Cloud Relay + native libwebrtc (STUN/TURN + SDP/ICE) with Optional LAN Turbo featuring Hardware H.264 MediaCodec, Adaptive Bitrate (ABR) Auto-Scaler, and mDNS zero-IP discovery.",
+        howToUse = "Use Cloud Relay automatically across different networks, or tap 'Scan Wi-Fi' inside Direct LAN Turbo on the same Wi-Fi. Probe STUN or add a TURN server under Settings.",
         requiredPermissions = "INTERNET, ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE.",
-        securityImplications = "Cloud Relay is strictly owner-isolated to your Google UID. Direct LAN Turbo additionally checks an ephemeral SHA-256 session token.",
-        whenDisabled = "Remote preview frames cannot flow between devices.",
-        simpleNote = "App mein ab DONO mode hain: Cloud Relay (alag-alag network pe bina IP setup ke automatic kaam karta hai) aur Direct LAN Turbo (same Wi-Fi pe high FPS ke liye optional).",
+        securityImplications = "Cloud Relay and WebRTC signaling are strictly isolated per Google UID. Direct LAN Turbo encrypts H.264/JPEG/Audio frames with MRC2 AES-256-GCM.",
+        whenDisabled = "Remote frames fall back safely from Hardware H.264 to compressed JPEG frames if a device decoder lacks support.",
+        simpleNote = "Alag network pe Cloud Relay + WebRTC STUN/TURN use hota hai. Same Wi-Fi par Hardware H.264 + ABR Auto-Scaler + Scan Wi-Fi (mDNS) bina IP yaad rakhe instant connect kar deta hai!",
         stepByStepGuide = listOf(
-            "Alag Networks (4G/5G/Wi-Fi): Cloud Relay automatic hai — Give Access pe Share karo, Take Access pe 'Watch Live' dabao.",
-            "Same Wi-Fi (High FPS): Optional Direct LAN Turbo card kholo, Host Endpoint + Ephemeral Token paste karo aur 'Connect LAN Turbo' dabao."
+            "Alag Networks (4G/5G/Wi-Fi): Cloud Relay automatic hai — Settings mein 'Probe STUN NAT' ya custom TURN bhi check kar sakte ho.",
+            "Same Wi-Fi: Direct LAN Turbo mein 'Scan Wi-Fi' dabao → host card pe tap karo → ABR + H.264 automatic optimal quality adjust karega."
         )
     )
 

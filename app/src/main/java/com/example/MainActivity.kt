@@ -2,8 +2,11 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.projection.MediaProjectionManager
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -56,7 +59,9 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +88,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.signOutSafely
+import com.example.core.EncryptedHandshakeCodec
 import com.example.core.FeatureInfoSpec
 import com.example.core.SecureTokenStore
 import com.example.core.configureAppCheck
@@ -94,7 +100,10 @@ import com.example.streaming.ScreenShareForegroundService
 import com.example.ui.MrConnectViewModel
 import com.example.ui.components.GlassStatusPill
 import com.example.ui.components.LiquidInfoOverlay
+import com.example.ui.components.LocalAgslShadersEnabled
+import com.example.ui.components.LocalParallaxTilt
 import com.example.ui.components.MatrixRainBackground
+import com.example.ui.components.rememberParallaxTilt
 import com.example.ui.screens.AppLockScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DiagnosticsScreen
@@ -102,6 +111,7 @@ import com.example.ui.screens.GiveAccessScreen
 import com.example.ui.screens.GuideScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TakeAccessScreen
+import com.example.ui.theme.AnimationMode
 import com.example.ui.theme.LocalGlassPalette
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusError
@@ -109,6 +119,9 @@ import com.example.ui.theme.StatusSuccess
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 enum class MainTab(
     val label: String,
@@ -122,6 +135,9 @@ enum class MainTab(
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingNfcPayload = MutableStateFlow<String?>(null)
+    private var nfcAdapter: NfcAdapter? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -132,6 +148,11 @@ class MainActivity : ComponentActivity() {
         // MR Connect's own non-password dashboard UI during screen sharing.
         applyNotSensitiveWindowHint()
 
+        nfcAdapter = runCatching { NfcAdapter.getDefaultAdapter(this) }.getOrNull()
+        EncryptedHandshakeCodec.extractPayloadFromNfcIntent(intent)?.let {
+            pendingNfcPayload.value = it
+        }
+
         enableEdgeToEdge()
         setContent {
             val prefsRepo = remember { PreferencesRepository(applicationContext) }
@@ -139,14 +160,58 @@ class MainActivity : ComponentActivity() {
                 initialValue = com.example.data.local.LocalAppPreferences()
             )
             MyApplicationTheme(themePreset = prefs.themePreset) {
-                MrConnectRoot()
+                MrConnectRoot(
+                    pendingNfcPayload = pendingNfcPayload.asStateFlow(),
+                    onConsumeNfcPayload = { pendingNfcPayload.value = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        EncryptedHandshakeCodec.extractPayloadFromNfcIntent(intent)?.let { payload ->
+            pendingNfcPayload.value = payload
         }
     }
 
     override fun onResume() {
         super.onResume()
         applyNotSensitiveWindowHint()
+        enableNfcForegroundDispatch()
+    }
+
+    override fun onPause() {
+        disableNfcForegroundDispatch()
+        super.onPause()
+    }
+
+    private fun enableNfcForegroundDispatch() {
+        val adapter = nfcAdapter ?: return
+        runCatching {
+            if (!adapter.isEnabled) return
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, javaClass).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                flags
+            )
+            val ndefFilter = IntentFilter(NfcAdapter.ACTION_NDEF_DISCOVERED).apply {
+                addDataType(EncryptedHandshakeCodec.MIME_TYPE)
+            }
+            adapter.enableForegroundDispatch(this, pendingIntent, arrayOf(ndefFilter), null)
+        }
+    }
+
+    private fun disableNfcForegroundDispatch() {
+        val adapter = nfcAdapter ?: return
+        runCatching { adapter.disableForegroundDispatch(this) }
     }
 
     private fun applyNotSensitiveWindowHint() {
@@ -157,7 +222,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MrConnectRoot() {
+private fun MrConnectRoot(
+    pendingNfcPayload: StateFlow<String?>,
+    onConsumeNfcPayload: () -> Unit
+) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     var holdingForVerification by remember { mutableStateOf(false) }
 
@@ -182,13 +250,21 @@ private fun MrConnectRoot() {
         )
     } else {
         key(user.uid) {
-            AuthenticatedWorkspace(uid = user.uid)
+            AuthenticatedWorkspace(
+                uid = user.uid,
+                pendingNfcPayload = pendingNfcPayload,
+                onConsumeNfcPayload = onConsumeNfcPayload
+            )
         }
     }
 }
 
 @Composable
-private fun AuthenticatedWorkspace(uid: String) {
+private fun AuthenticatedWorkspace(
+    uid: String,
+    pendingNfcPayload: StateFlow<String?>,
+    onConsumeNfcPayload: () -> Unit
+) {
     val context = LocalContext.current
     val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
@@ -224,6 +300,16 @@ private fun AuthenticatedWorkspace(uid: String) {
     var showGuide by rememberSaveable { mutableStateOf(false) }
     var activeInfoSpec by remember { mutableStateOf<FeatureInfoSpec?>(null) }
 
+    val incomingNfc by pendingNfcPayload.collectAsStateWithLifecycle()
+    LaunchedEffect(incomingNfc) {
+        val payload = incomingNfc
+        if (!payload.isNullOrBlank()) {
+            selectedTab = MainTab.TAKE_ACCESS
+            viewModel.acceptEncryptedHandshakePayload(payload, "NFC Tap")
+            onConsumeNfcPayload()
+        }
+    }
+
     // Refresh real Android OS permission status on every ON_RESUME
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -248,7 +334,9 @@ private fun AuthenticatedWorkspace(uid: String) {
                 data = result.data!!,
                 quality = prefs.qualityPreset,
                 targetFps = prefs.targetFps,
-                audioEnabled = prefs.audioSharingEnabled
+                audioEnabled = prefs.audioSharingEnabled,
+                hardwareCodecEnabled = prefs.hardwareCodecEnabled,
+                adaptiveBitrateEnabled = prefs.adaptiveBitrateEnabled
             )
             ContextCompat.startForegroundService(context, startIntent)
             viewModel.logLocal("SCREEN_SHARE", "INFO", "User granted MediaProjection consent.")
@@ -285,10 +373,22 @@ private fun AuthenticatedWorkspace(uid: String) {
         viewModel.showBanner("Screen sharing stopped.", false)
     }
 
+    val parallaxTilt = rememberParallaxTilt(
+        enabled = prefs.gyroParallaxEnabled && prefs.animationMode != AnimationMode.OFF
+    )
+
+    CompositionLocalProvider(
+        LocalParallaxTilt provides parallaxTilt,
+        LocalAgslShadersEnabled provides (prefs.agslShadersEnabled && prefs.animationMode != AnimationMode.OFF)
+    ) {
     Box(modifier = Modifier.fillMaxSize()) {
         MatrixRainBackground(
             enabled = prefs.matrixRainEnabled,
-            animationMode = prefs.animationMode
+            animationMode = prefs.animationMode,
+            glyphStyle = prefs.matrixGlyphStyle,
+            speedMultiplier = prefs.matrixSpeedMultiplier,
+            densityMultiplier = prefs.matrixDensityMultiplier,
+            agslShadersEnabled = prefs.agslShadersEnabled
         )
 
         if (isAppLocked) {
@@ -521,5 +621,6 @@ private fun AuthenticatedWorkspace(uid: String) {
             spec = activeInfoSpec,
             onDismiss = { activeInfoSpec = null }
         )
+    }
     }
 }

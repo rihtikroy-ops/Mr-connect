@@ -61,6 +61,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -89,7 +90,13 @@ fun LiquidGlassCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalGlassPalette.current
+    val tilt = LocalParallaxTilt.current
+    val useAgsl = LocalAgslShadersEnabled.current
+    val causticShaderState = rememberCardCausticShaderState()
+    val causticPhase = rememberFluidPhaseSeconds(active = useAgsl && highlighted)
     val accent = accentOverride ?: palette.accent
+    val sheenShiftX = tilt.rollX * 160f
+    val sheenShiftY = tilt.pitchY * 120f
     val borderBrush = Brush.linearGradient(
         colors = if (highlighted) {
             listOf(
@@ -106,8 +113,8 @@ fun LiquidGlassCard(
                 accent.copy(alpha = 0.18f)
             )
         },
-        start = Offset.Zero,
-        end = Offset(600f, 600f)
+        start = Offset(sheenShiftX * 0.4f, sheenShiftY * 0.4f),
+        end = Offset(600f + sheenShiftX, 600f + sheenShiftY)
     )
 
     val fillBrush = Brush.verticalGradient(
@@ -120,6 +127,11 @@ fun LiquidGlassCard(
 
     Box(
         modifier = modifier
+            .graphicsLayer {
+                rotationY = tilt.rollX * 2.2f
+                rotationX = -tilt.pitchY * 2.2f
+                cameraDistance = 16f * density
+            }
             .shadow(
                 elevation = if (highlighted) 16.dp else 10.dp,
                 shape = shape,
@@ -129,18 +141,30 @@ fun LiquidGlassCard(
             .clip(shape)
             .background(fillBrush)
             .drawBehind {
-                // Specular liquid sheen sweeping across upper edge
-                drawRect(
-                    brush = Brush.linearGradient(
+                // Specular AGSL GPU caustic sheen (or gradient sweep fallback on Android < 13)
+                val brush = if (useAgsl) {
+                    resolveCardCausticBrush(
+                        shaderState = causticShaderState,
+                        width = size.width,
+                        height = size.height,
+                        timeSec = causticPhase,
+                        tiltX = tilt.rollX,
+                        tiltY = tilt.pitchY,
+                        accent = accent,
+                        highlighted = highlighted
+                    )
+                } else {
+                    Brush.linearGradient(
                         colors = listOf(
-                            Color.White.copy(alpha = 0.10f),
-                            accent.copy(alpha = if (highlighted) 0.08f else 0.03f),
+                            Color.White.copy(alpha = 0.11f),
+                            accent.copy(alpha = if (highlighted) 0.09f else 0.03f),
                             Color.Transparent
                         ),
-                        start = Offset(0f, 0f),
-                        end = Offset(size.width * 0.65f, size.height * 0.5f)
+                        start = Offset((sheenShiftX * 0.5f).coerceAtLeast(0f), (sheenShiftY * 0.4f).coerceAtLeast(0f)),
+                        end = Offset(size.width * 0.65f + sheenShiftX, size.height * 0.5f + sheenShiftY)
                     )
-                )
+                }
+                drawRect(brush = brush)
             }
             .border(
                 width = if (highlighted) 1.3.dp else 1.dp,

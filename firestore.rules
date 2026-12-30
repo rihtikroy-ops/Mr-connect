@@ -322,6 +322,25 @@ service cloud.firestore {
 
           allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) && isValidId(viewerId);
         }
+
+        // Live AR Neon Laser Pointer & Drawing Annotations (strictly single 'live' doc)
+        match /annotations/{annotationId} {
+          allow get: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) && annotationId == 'live';
+          allow list: if false;
+
+          allow create, update: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(sessionId) &&
+            annotationId == 'live' &&
+            incoming().keys().hasAll(['userId', 'senderDeviceId', 'payloadJson', 'updatedAt']) &&
+            incoming().keys().hasOnly(['userId', 'senderDeviceId', 'payloadJson', 'updatedAt']) &&
+            incoming().userId == userId &&
+            isValidId(incoming().senderDeviceId) &&
+            incoming().payloadJson is string && incoming().payloadJson.size() >= 2 && incoming().payloadJson.size() <= 24000 &&
+            isValidPastOrNowTimestamp(incoming().updatedAt);
+
+          allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) && annotationId == 'live';
+        }
       }
 
       // Sanitized cloud connection audit logs

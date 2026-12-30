@@ -24,6 +24,8 @@ import android.media.ImageReader
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -86,6 +88,8 @@ class ScreenShareForegroundService : Service() {
         const val EXTRA_TARGET_FPS = "extra_target_fps"
         const val EXTRA_AUDIO_ENABLED = "extra_audio_enabled"
         const val EXTRA_SESSION_ID = "extra_session_id"
+        const val EXTRA_HW_CODEC = "extra_hw_codec"
+        const val EXTRA_ABR_ENABLED = "extra_abr_enabled"
 
         fun createStartIntent(
             context: Context,
@@ -94,7 +98,9 @@ class ScreenShareForegroundService : Service() {
             quality: StreamQualityPreset,
             targetFps: Int,
             audioEnabled: Boolean = false,
-            sessionId: String? = null
+            sessionId: String? = null,
+            hardwareCodecEnabled: Boolean = true,
+            adaptiveBitrateEnabled: Boolean = true
         ): Intent = Intent(context, ScreenShareForegroundService::class.java).apply {
             action = ACTION_START
             putExtra(EXTRA_RESULT_CODE, resultCode)
@@ -103,18 +109,24 @@ class ScreenShareForegroundService : Service() {
             putExtra(EXTRA_TARGET_FPS, targetFps)
             putExtra(EXTRA_AUDIO_ENABLED, audioEnabled)
             putExtra(EXTRA_SESSION_ID, sessionId)
+            putExtra(EXTRA_HW_CODEC, hardwareCodecEnabled)
+            putExtra(EXTRA_ABR_ENABLED, adaptiveBitrateEnabled)
         }
 
         fun createUpdateConfigIntent(
             context: Context,
             quality: StreamQualityPreset,
             targetFps: Int,
-            audioEnabled: Boolean
+            audioEnabled: Boolean,
+            hardwareCodecEnabled: Boolean = true,
+            adaptiveBitrateEnabled: Boolean = true
         ): Intent = Intent(context, ScreenShareForegroundService::class.java).apply {
             action = ACTION_UPDATE_CONFIG
             putExtra(EXTRA_QUALITY, quality.name)
             putExtra(EXTRA_TARGET_FPS, targetFps)
             putExtra(EXTRA_AUDIO_ENABLED, audioEnabled)
+            putExtra(EXTRA_HW_CODEC, hardwareCodecEnabled)
+            putExtra(EXTRA_ABR_ENABLED, adaptiveBitrateEnabled)
         }
 
         fun createToggleMuteIntent(context: Context): Intent =
@@ -141,12 +153,18 @@ class ScreenShareForegroundService : Service() {
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
     private var floatingOverlayView: View? = null
+    private var h264Encoder: H264VideoEncoder? = null
+    private var abrController: AdaptiveBitrateController? = null
+    private var nsdLanDiscovery: NsdLanDiscovery? = null
 
     private val isCapturing = AtomicBoolean(false)
     private val isAudioCapturing = AtomicBoolean(false)
     private val isAudioMuted = AtomicBoolean(false)
+    private val useHardwareCodec = AtomicBoolean(true)
+    private val useAdaptiveBitrate = AtomicBoolean(true)
     private val currentQuality = AtomicReference(StreamQualityPreset.P720)
     private val currentTargetFps = AtomicInteger(24)
+    private val currentJpegQuality = AtomicInteger(StreamQualityPreset.P720.jpegQuality)
 
     @Volatile
     private var currentCaptureW: Int = 720
@@ -220,10 +238,21 @@ class ScreenShareForegroundService : Service() {
                     val newQuality = safeEnum(intent.getStringExtra(EXTRA_QUALITY), currentQuality.get())
                     val newFps = intent.getIntExtra(EXTRA_TARGET_FPS, currentTargetFps.get()).coerceIn(15, 60)
                     val audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, isAudioCapturing.get())
-                    val qualityChanged = newQuality != currentQuality.get()
+                    val hwCodec = intent.getBooleanExtra(EXTRA_HW_CODEC, useHardwareCodec.get())
+                    val abrEnabled = intent.getBooleanExtra(EXTRA_ABR_ENABLED, useAdaptiveBitrate.get())
+                    val qualityChanged = newQuality != currentQuality.get() || hwCodec != useHardwareCodec.get()
                     currentQuality.set(newQuality)
                     currentTargetFps.set(newFps)
-                    ScreenShareRuntimeHolder.update { it.copy(targetFps = newFps) }
+                    currentJpegQuality.set(newQuality.jpegQuality)
+                    useHardwareCodec.set(hwCodec)
+                    useAdaptiveBitrate.set(abrEnabled)
+                    abrController?.updateCeilings(newQuality, newFps)
+                    ScreenShareRuntimeHolder.update {
+                        it.copy(
+                            targetFps = newFps,
+                            abrTierLabel = if (abrEnabled) "ABR AUTO · ${newQuality.shortLabel}" else "MANUAL · ${newQuality.shortLabel}"
+                        )
+                    }
                     if (qualityChanged) {
                         captureHandler?.post { rebuildVirtualDisplay(newQuality) }
                     }
@@ -254,6 +283,8 @@ class ScreenShareForegroundService : Service() {
                 val targetFps = intent.getIntExtra(EXTRA_TARGET_FPS, 24).coerceIn(15, 60)
                 val audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false)
                 val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
+                useHardwareCodec.set(intent.getBooleanExtra(EXTRA_HW_CODEC, true))
+                useAdaptiveBitrate.set(intent.getBooleanExtra(EXTRA_ABR_ENABLED, true))
                 val includeMicType = audioEnabled && hasRecordAudioPermission()
 
                 startForegroundWithNotification("Preparing secure capture (${quality.shortLabel})...", includeMicType)
@@ -304,6 +335,8 @@ class ScreenShareForegroundService : Service() {
         try {
             currentQuality.set(quality)
             currentTargetFps.set(targetFps)
+            currentJpegQuality.set(quality.jpegQuality)
+            abrController = AdaptiveBitrateController(quality, targetFps)
             isAudioMuted.set(false)
 
             val projectionManager = getSystemService(MediaProjectionManager::class.java)
@@ -329,6 +362,12 @@ class ScreenShareForegroundService : Service() {
             )
             lanServer = server
             val endpoint = server.start()
+            if (server.port in 1..65535) {
+                val nsd = nsdLanDiscovery ?: NsdLanDiscovery(this).also { nsdLanDiscovery = it }
+                val deviceId = com.example.core.SecureTokenStore(this).getOrCreateDeviceId()
+                val label = "MR-${Build.MODEL.replace(" ", "").take(12)}"
+                nsd.registerHostService(label, server.port, deviceId)
+            }
 
             fpsCounterStartMs = System.currentTimeMillis()
             framesInWindow = 0
@@ -350,6 +389,7 @@ class ScreenShareForegroundService : Service() {
                     active = true,
                     sessionId = sessionId,
                     resolutionLabel = "${currentCaptureW}×${currentCaptureH}",
+                    abrTierLabel = if (useAdaptiveBitrate.get()) "ABR AUTO · ${quality.shortLabel}" else "MANUAL · ${quality.shortLabel}",
                     targetFps = targetFps,
                     hostEndpoint = endpoint,
                     ephemeralToken = ephemeralToken,
@@ -396,6 +436,26 @@ class ScreenShareForegroundService : Service() {
         virtualDisplay = null
         runCatching { imageReader?.close() }
         imageReader = null
+        runCatching { h264Encoder?.release() }
+        h264Encoder = null
+
+        val codecLabel = if (useHardwareCodec.get()) {
+            val enc = H264VideoEncoder(
+                width = captureW,
+                height = captureH,
+                initialBitrateBps = quality.targetBitrateKbps * 1000,
+                fps = currentTargetFps.get()
+            )
+            if (enc.isInitialized) {
+                h264Encoder = enc
+                "H.264 HW"
+            } else {
+                enc.release()
+                "JPEG"
+            }
+        } else {
+            "JPEG"
+        }
 
         val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
@@ -417,7 +477,8 @@ class ScreenShareForegroundService : Service() {
         ScreenShareRuntimeHolder.update {
             it.copy(
                 resolutionLabel = "${captureW}×${captureH}",
-                orientationLabel = currentOrientationLabel
+                orientationLabel = currentOrientationLabel,
+                codecLabel = codecLabel
             )
         }
     }
@@ -462,11 +523,21 @@ class ScreenShareForegroundService : Service() {
             val blackOrProtected = isLikelyBlackFrame(croppedBitmap)
 
             val out = ByteArrayOutputStream()
-            croppedBitmap.compress(Bitmap.CompressFormat.JPEG, quality.jpegQuality, out)
+            val jpegQuality = currentJpegQuality.get().coerceIn(30, 85)
+            croppedBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             val jpegBytes = out.toByteArray()
 
-            // Broadcast AES-256-GCM encrypted frame to any authenticated LAN viewer
-            lanServer?.broadcastFrame(jpegBytes, now)
+            // Prefer Hardware H.264 NALU broadcast on LAN when available; fall back cleanly to JPEG
+            val enc = h264Encoder
+            val nalu = if (useHardwareCodec.get() && enc?.isInitialized == true) {
+                enc.encodeFrame(croppedBitmap)
+            } else null
+            if (nalu != null && nalu.isNotEmpty()) {
+                lanServer?.broadcastH264Frame(nalu, captureW, captureH, now)
+            } else {
+                lanServer?.broadcastFrame(jpegBytes, now)
+            }
+            val encodeLatencyMs = (System.currentTimeMillis() - now).coerceAtLeast(0L)
 
             // Emit throttled downscaled frame for automatic cross-network Cloud Relay
             if (now - lastRelayFrameAtMs >= 650L) {
@@ -514,12 +585,33 @@ class ScreenShareForegroundService : Service() {
             val prev = ScreenShareRuntimeHolder.state.value
             var newFps = prev.measuredFps
             var newBitrate = prev.bitrateKbps
+            var newAbrTier = prev.abrTierLabel
             if (elapsed >= 1_000L) {
                 newFps = ((framesInWindow * 1000L) / elapsed).toInt()
                 newBitrate = (((bytesInWindow * 8L) / 1000L) * 1000L / elapsed).toInt()
                 framesInWindow = 0
                 bytesInWindow = 0L
                 fpsCounterStartMs = now
+
+                if (useAdaptiveBitrate.get()) {
+                    val decision = abrController?.evaluate(
+                        measuredFps = newFps,
+                        frameEncodeLatencyMs = encodeLatencyMs,
+                        onCellular = isOnCellularNetwork()
+                    )
+                    if (decision != null) {
+                        newAbrTier = decision.tierLabel
+                        currentJpegQuality.set(decision.jpegQuality)
+                        currentTargetFps.set(decision.targetFps)
+                        h264Encoder?.updateBitrate(decision.h264BitrateBps)
+                        if (decision.resolutionChanged && decision.preset != currentQuality.get()) {
+                            currentQuality.set(decision.preset)
+                            captureHandler?.post { rebuildVirtualDisplay(decision.preset) }
+                        }
+                    }
+                } else {
+                    newAbrTier = "MANUAL · ${currentQuality.get().shortLabel}"
+                }
             }
             val linkQuality = when {
                 newFps >= targetFps * 0.8 -> ConnectionQuality.EXCELLENT
@@ -532,6 +624,8 @@ class ScreenShareForegroundService : Service() {
                     active = true,
                     measuredFps = newFps,
                     bitrateKbps = newBitrate,
+                    abrTierLabel = newAbrTier,
+                    targetFps = currentTargetFps.get(),
                     totalFrames = it.totalFrames + 1L,
                     isBlackOrProtectedFrame = blackOrProtected,
                     quality = linkQuality,
@@ -756,8 +850,11 @@ class ScreenShareForegroundService : Service() {
         stopAudioCapture()
         removeFloatingStopOverlay()
         runCatching { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener) }
+        runCatching { nsdLanDiscovery?.unregisterHostService() }
         runCatching { lanServer?.stop() }
         lanServer = null
+        runCatching { h264Encoder?.release() }
+        h264Encoder = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -770,7 +867,15 @@ class ScreenShareForegroundService : Service() {
         runCatching { captureThread?.quitSafely() }
         captureThread = null
         captureHandler = null
+        abrController = null
         ScreenShareRuntimeHolder.reset(errorMessage)
+    }
+
+    private fun isOnCellularNetwork(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
     private fun ensureNotificationChannel() {
@@ -854,6 +959,8 @@ class ScreenShareForegroundService : Service() {
 
     override fun onDestroy() {
         stopCaptureInternal(null)
+        runCatching { nsdLanDiscovery?.release() }
+        nsdLanDiscovery = null
         serviceScope.cancel()
         super.onDestroy()
     }

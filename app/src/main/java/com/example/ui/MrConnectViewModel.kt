@@ -15,6 +15,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.AudioRouteDiagnostics
 import com.example.core.AudioRouteHelper
 import com.example.core.CryptoUtils
+import com.example.core.EncryptedHandshakeCodec
+import com.example.core.HapticEngine
+import com.example.core.HapticPattern
 import com.example.core.LanFrameCipher
 import com.example.core.PermissionCardModel
 import com.example.core.PermissionInspector
@@ -40,11 +43,24 @@ import com.example.data.model.StreamQualityPreset
 import com.example.data.model.TransportMode
 import com.example.data.model.safeEnum
 import com.example.data.remote.MrConnectRepository
+import com.example.streaming.AdaptiveBitrateController
+import com.example.streaming.ArAnnotationCodec
+import com.example.streaming.ArAnnotationPayload
+import com.example.streaming.ArStroke
+import com.example.streaming.ArToolMode
+import com.example.streaming.DiscoveredLanHost
 import com.example.streaming.LanFrameClient
+import com.example.streaming.NsdLanDiscovery
 import com.example.streaming.ScreenShareForegroundService
 import com.example.streaming.ScreenShareRuntimeHolder
 import com.example.streaming.ScreenShareRuntimeState
+import com.example.streaming.StunBindingProbe
+import com.example.streaming.TurnServerConfig
 import com.example.streaming.ViewerRuntimeState
+import com.example.streaming.WebRtcDiagnosticsState
+import com.example.streaming.WebRtcPeerEngine
+import com.example.ui.components.MatrixGlyphStyle
+import com.example.ui.components.TelemetrySample
 import com.example.ui.theme.AnimationMode
 import com.example.ui.theme.ThemePreset
 import com.google.firebase.Firebase
@@ -160,11 +176,43 @@ class MrConnectViewModel(
     private val _viewerState = MutableStateFlow(ViewerRuntimeState())
     val viewerState: StateFlow<ViewerRuntimeState> = _viewerState.asStateFlow()
 
+    private val _telemetryHistory = MutableStateFlow<List<TelemetrySample>>(emptyList())
+    val telemetryHistory: StateFlow<List<TelemetrySample>> = _telemetryHistory.asStateFlow()
+
+    private val _localBatteryPercent = MutableStateFlow(readBatteryPercent())
+    val localBatteryPercent: StateFlow<Int> = _localBatteryPercent.asStateFlow()
+
+    private val _arAnnotations = MutableStateFlow(ArAnnotationPayload())
+    val arAnnotations: StateFlow<ArAnnotationPayload> = _arAnnotations.asStateFlow()
+
+    private val _arToolMode = MutableStateFlow(ArToolMode.OFF)
+    val arToolMode: StateFlow<ArToolMode> = _arToolMode.asStateFlow()
+
+    private val _arPenColorHex = MutableStateFlow(0xFF00FF88L)
+    val arPenColorHex: StateFlow<Long> = _arPenColorHex.asStateFlow()
+
     private val _aiAuditState = MutableStateFlow<AiAuditUiState>(AiAuditUiState.Idle)
     val aiAuditState: StateFlow<AiAuditUiState> = _aiAuditState.asStateFlow()
 
     private val pairingRateLimiter = SlidingWindowRateLimiter(maxAttempts = 5, windowMs = 60_000L)
     private val pinRateLimiter = SlidingWindowRateLimiter(maxAttempts = 5, windowMs = 60_000L)
+    private var activeWebRtcSessionId: String? = null
+    private val appliedRemoteIceIds = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val webRtcEngine = WebRtcPeerEngine(appContext) { sdpMid, sdpMLineIndex, candidate ->
+        val sid = activeWebRtcSessionId ?: return@WebRtcPeerEngine
+        if (Firebase.auth.currentUser != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.publishIceCandidate(sid, localDeviceId, sdpMid, sdpMLineIndex, candidate)
+            }
+        }
+    }
+    val webRtcDiagnostics: StateFlow<WebRtcDiagnosticsState> = webRtcEngine.diagnostics
+
+    private val nsdDiscovery = NsdLanDiscovery(appContext)
+    val discoveredLanHosts: StateFlow<List<DiscoveredLanHost>> = nsdDiscovery.discoveredHosts
+    val isScanningLan: StateFlow<Boolean> = nsdDiscovery.isScanning
+    private val hapticEngine = HapticEngine(appContext)
+
     private var cloudObserversJob: Job? = null
     private var cloudLogsJob: Job? = null
     private var cloudLogsSeverityFilter: String = "ALL"
@@ -176,12 +224,15 @@ class MrConnectViewModel(
     private var viewerPresenceJob: Job? = null
     private var hostPresenceObserverJob: Job? = null
     private var iceObserverJob: Job? = null
+    private var arAnnotationObserverJob: Job? = null
     private var telemetrySyncJob: Job? = null
     private var relayLifecycleJob: Job? = null
     private var relayUploadJob: Job? = null
     private var aiAuditJob: Job? = null
     private var activeHostSessionId: String? = null
     private var activeViewerPresenceSessionId: String? = null
+    private var activeArSessionId: String? = null
+    private var lastLaserPublishMs = 0L
     private var pendingApprovedSessionId: String? = null
     private var creatingHostSession = false
     private var lastUploadedSeq = -1L
@@ -274,8 +325,16 @@ class MrConnectViewModel(
         telemetrySyncJob?.cancel()
         telemetrySyncJob = viewModelScope.launch {
             while (isActive) {
-                delay(10_000L)
+                delay(2_000L)
+                _localBatteryPercent.value = readBatteryPercent()
                 val share = hostShareState.value
+                if (share.active && !_viewerState.value.connected) {
+                    recordTelemetrySample(
+                        fps = share.measuredFps,
+                        latencyMs = if (share.connectedViewers > 0) 24 else 0,
+                        bitrateKbps = share.bitrateKbps
+                    )
+                }
                 val targetSessionId = share.sessionId ?: activeHostSessionId
                 if (share.active && !targetSessionId.isNullOrBlank()) {
                     repository.updateSessionTelemetry(
@@ -342,6 +401,7 @@ class MrConnectViewModel(
                                 }
                                 startHostPresenceObserver(createdId)
                                 startIceObserver(createdId)
+                                startArAnnotationObserver(createdId)
                                 repository.registerOrHeartbeatDevice(localDeviceId, localDeviceName, DeviceRole.DUAL, true)
                                 logLocal("CLOUD_RELAY", "INFO", "Created cross-network Cloud Relay session $createdId.")
                             }.onFailure { err ->
@@ -352,6 +412,7 @@ class MrConnectViewModel(
                     } else if (!share.sessionId.isNullOrBlank() && hostPresenceObserverJob == null) {
                         startHostPresenceObserver(share.sessionId)
                         startIceObserver(share.sessionId)
+                        startArAnnotationObserver(share.sessionId)
                     }
                 } else if (wasActive) {
                     wasActive = false
@@ -360,12 +421,14 @@ class MrConnectViewModel(
                     hostPresenceObserverJob = null
                     iceObserverJob?.cancel()
                     iceObserverJob = null
+                    stopArAnnotationObserver()
                     _iceCandidates.value = emptyList()
                     val sessionToClose = activeHostSessionId
                     activeHostSessionId = null
                     creatingHostSession = false
                     if (!sessionToClose.isNullOrBlank()) {
                         repository.clearRelayFrame(sessionToClose)
+                        repository.clearArAnnotations(sessionToClose)
                         repository.updateSessionConsent(sessionToClose, SessionStatus.ENDED, localDeviceId)
                         repository.registerOrHeartbeatDevice(localDeviceId, localDeviceName, DeviceRole.DUAL, false)
                         logLocal("CLOUD_RELAY", "INFO", "Cleared Cloud Relay frames and ended session $sessionToClose.")
@@ -443,16 +506,99 @@ class MrConnectViewModel(
     }
 
     private fun startIceObserver(sessionId: String) {
+        activeWebRtcSessionId = sessionId
+        appliedRemoteIceIds.clear()
         iceObserverJob?.cancel()
         iceObserverJob = viewModelScope.launch {
             repository.observeIceCandidates(sessionId)
                 .catch { e -> if (e is CancellationException) throw e }
                 .collect { list ->
                     _iceCandidates.value = list
+                    list.filter { it.senderDeviceId != localDeviceId && appliedRemoteIceIds.add(it.id) }
+                        .forEach { ice ->
+                            webRtcEngine.addRemoteIceCandidate(
+                                sdpMid = ice.sdpMid.ifBlank { "0" },
+                                sdpMLineIndex = ice.sdpMLineIndex.toInt(),
+                                candidate = ice.candidate
+                            )
+                        }
                     if (list.isNotEmpty()) {
-                        _signalingStatus.value = "Signaling active (${list.size} ICE candidate(s) exchanged; pixels via Cloud Relay)"
+                        val iceState = webRtcEngine.diagnostics.value.iceConnectionState
+                        _signalingStatus.value = "WebRTC ICE $iceState (${list.size} candidates; Cloud Relay active)"
                     }
                 }
+        }
+    }
+
+    private fun startArAnnotationObserver(sessionId: String) {
+        if (sessionId.isBlank()) return
+        activeArSessionId = sessionId
+        arAnnotationObserverJob?.cancel()
+        arAnnotationObserverJob = viewModelScope.launch {
+            repository.observeArAnnotations(sessionId)
+                .catch { e -> if (e is CancellationException) throw e }
+                .collect { payload ->
+                    _arAnnotations.value = payload
+                }
+        }
+    }
+
+    private fun stopArAnnotationObserver() {
+        arAnnotationObserverJob?.cancel()
+        arAnnotationObserverJob = null
+        activeArSessionId = null
+        _arAnnotations.value = ArAnnotationPayload()
+    }
+
+    fun setArToolMode(mode: ArToolMode) {
+        _arToolMode.value = mode
+        if (mode == ArToolMode.LASER) {
+            triggerHaptic(HapticPattern.LASER_PING)
+        }
+    }
+
+    fun setArPenColor(colorHex: Long) {
+        _arPenColorHex.value = colorHex
+    }
+
+    fun updateArLaser(nx: Float, ny: Float, active: Boolean) {
+        val current = _arAnnotations.value
+        val updated = current.copy(
+            laserX = nx,
+            laserY = ny,
+            laserActive = active,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        _arAnnotations.value = updated
+        val sid = activeArSessionId ?: _viewerState.value.sessionId ?: activeHostSessionId ?: return
+        val now = System.currentTimeMillis()
+        if (!active || now - lastLaserPublishMs >= 120L) {
+            lastLaserPublishMs = now
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.publishArAnnotations(sid, localDeviceId, ArAnnotationCodec.encode(updated))
+            }
+        }
+    }
+
+    fun addArStroke(stroke: ArStroke) {
+        val current = _arAnnotations.value
+        val updated = current.copy(
+            strokes = (current.strokes + stroke).takeLast(16),
+            updatedAtMs = System.currentTimeMillis()
+        )
+        _arAnnotations.value = updated
+        val sid = activeArSessionId ?: _viewerState.value.sessionId ?: activeHostSessionId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.publishArAnnotations(sid, localDeviceId, ArAnnotationCodec.encode(updated))
+        }
+    }
+
+    fun clearArAnnotations() {
+        val empty = ArAnnotationPayload(updatedAtMs = System.currentTimeMillis())
+        _arAnnotations.value = empty
+        val sid = activeArSessionId ?: _viewerState.value.sessionId ?: activeHostSessionId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.clearArAnnotations(sid)
         }
     }
 
@@ -521,20 +667,39 @@ class MrConnectViewModel(
 
     fun sendSignalingOffer(sessionId: String) {
         viewModelScope.launch {
+            activeWebRtcSessionId = sessionId
+            val turnCfg = currentTurnConfig()
+            val mappedPublic = webRtcEngine.probePublicEndpoint()
+            val realOffer = webRtcEngine.createHostOfferSdp(turnCfg)
             val endpoint = hostShareState.value.hostEndpoint
-            val offerStub = "v=0\r\no=mrconnect 1 1 IN IP4 0.0.0.0\r\ns=MRConnectScreen\r\nt=0 0\r\na=mrconnect-mode:signaling-only\r\n"
-            val candidate = "candidate:1 1 udp 2122260223 ${endpoint?.substringBefore(":") ?: "relay"} ${endpoint?.substringAfter(":", "0") ?: "0"} typ host"
+            val offerSdp = realOffer ?: buildString {
+                appendLine("v=0")
+                appendLine("o=mrconnect 1 1 IN IP4 ${mappedPublic?.substringBefore(":") ?: "0.0.0.0"}")
+                appendLine("s=MRConnectScreen")
+                appendLine("t=0 0")
+                appendLine("a=mrconnect-stun:${mappedPublic ?: "relay"}")
+            }
+            val candidate = if (mappedPublic != null) {
+                val (pubIp, pubPort) = mappedPublic.split(":").let { it[0] to it.getOrElse(1) { "0" } }
+                "candidate:1 1 udp 1686052607 $pubIp $pubPort typ srflx raddr 0.0.0.0 rport 0"
+            } else {
+                "candidate:1 1 udp 2122260223 ${endpoint?.substringBefore(":") ?: "relay"} ${endpoint?.substringAfter(":", "0") ?: "0"} typ host"
+            }
             repository.publishSignalingOfferWithCandidate(
                 sessionId = sessionId,
-                offerSdp = offerStub,
+                offerSdp = offerSdp,
                 hostEndpoint = endpoint,
                 senderDeviceId = localDeviceId,
-                sdpMid = "video",
+                sdpMid = "0",
                 sdpMLineIndex = 0,
                 candidate = candidate
             ).onSuccess {
-                _signalingStatus.value = "Offer & host ICE candidate published (awaiting viewer answer)"
-                logLocal("SIGNALING", "INFO", "Published batched WebRTC signaling offer + ICE for $sessionId.")
+                _signalingStatus.value = if (realOffer != null) {
+                    "WebRTC SDP Offer + ICE published (${mappedPublic ?: "gathering STUN"})"
+                } else {
+                    "SDP Offer + STUN srflx published (${mappedPublic ?: "Cloud Relay"})"
+                }
+                logLocal("SIGNALING", "INFO", "Published WebRTC SDP offer + STUN/ICE for $sessionId.")
             }.onFailure {
                 showBanner("Signaling offer failed: ${it.localizedMessage}", isError = true)
             }
@@ -543,21 +708,85 @@ class MrConnectViewModel(
 
     fun sendSignalingAnswer(sessionId: String) {
         viewModelScope.launch {
-            val answerStub = "v=0\r\no=mrconnect-viewer 1 1 IN IP4 0.0.0.0\r\ns=MRConnectAnswer\r\nt=0 0\r\na=mrconnect-mode:signaling-only\r\n"
+            activeWebRtcSessionId = sessionId
+            val turnCfg = currentTurnConfig()
+            val mappedPublic = webRtcEngine.probePublicEndpoint()
+            val remoteOffer = (sessionsState.value as? CloudUiState.Success)
+                ?.data?.firstOrNull { it.id == sessionId }?.signalingOfferSdp
+            val realAnswer = if (!remoteOffer.isNullOrBlank()) {
+                webRtcEngine.acceptOfferAndCreateAnswerSdp(remoteOffer, turnCfg)
+            } else null
+
+            val answerSdp = realAnswer ?: buildString {
+                appendLine("v=0")
+                appendLine("o=mrconnect-viewer 1 1 IN IP4 ${mappedPublic?.substringBefore(":") ?: "0.0.0.0"}")
+                appendLine("s=MRConnectAnswer")
+                appendLine("t=0 0")
+                appendLine("a=mrconnect-stun:${mappedPublic ?: "relay"}")
+            }
+            val candidate = if (mappedPublic != null) {
+                val (pubIp, pubPort) = mappedPublic.split(":").let { it[0] to it.getOrElse(1) { "0" } }
+                "candidate:2 1 udp 1686052607 $pubIp $pubPort typ srflx raddr 0.0.0.0 rport 0"
+            } else {
+                "candidate:2 1 udp 1686052607 viewer-relay 0 typ srflx"
+            }
             repository.publishSignalingAnswerWithCandidate(
                 sessionId = sessionId,
-                answerSdp = answerStub,
+                answerSdp = answerSdp,
                 senderDeviceId = localDeviceId,
-                sdpMid = "video",
+                sdpMid = "0",
                 sdpMLineIndex = 0,
-                candidate = "candidate:2 1 udp 1686052607 viewer-relay 0 typ srflx"
+                candidate = candidate
             ).onSuccess {
-                _signalingStatus.value = "Viewer SDP answer & ICE candidate published"
-                logLocal("SIGNALING", "INFO", "Published batched WebRTC signaling answer + ICE for $sessionId.")
+                _signalingStatus.value = if (realAnswer != null) {
+                    "WebRTC SDP Answer + ICE published (${mappedPublic ?: "STUN active"})"
+                } else {
+                    "Viewer SDP Answer & STUN candidate published"
+                }
+                logLocal("SIGNALING", "INFO", "Published WebRTC SDP answer + STUN/ICE for $sessionId.")
             }.onFailure {
                 showBanner("Signaling answer failed: ${it.localizedMessage}", isError = true)
             }
         }
+    }
+
+    fun probeStunConnectivity() {
+        viewModelScope.launch {
+            val mapped = webRtcEngine.probePublicEndpoint()
+            if (mapped != null) {
+                showBanner("STUN NAT traversal ready — public reflexive IP: $mapped", isError = false)
+                logLocal("WEBRTC", "INFO", "STUN mapped public endpoint verified: $mapped")
+            } else {
+                showBanner("Symmetric/strict NAT or offline — Cloud Relay remains active as fallback.", isError = false)
+                logLocal("WEBRTC", "WARNING", "STUN probe returned no mapped endpoint; Cloud Relay active.")
+            }
+        }
+    }
+
+    fun saveTurnServerConfig(url: String, username: String, password: String) {
+        viewModelScope.launch {
+            prefsRepo.setTurnConfig(url, username)
+            if (password.isNotBlank()) {
+                tokenStore.putSecret(TURN_PASS_KEY, password)
+            } else if (url.isBlank()) {
+                tokenStore.removeSecret(TURN_PASS_KEY)
+            }
+            showBanner(
+                if (url.isBlank()) "Custom TURN server cleared (using default STUN + Cloud Relay)."
+                else "Custom TURN server saved securely in Android Keystore.",
+                isError = false
+            )
+            logLocal("WEBRTC", "SECURITY", "Updated custom TURN/ICE configuration.")
+        }
+    }
+
+    private fun currentTurnConfig(): TurnServerConfig {
+        val p = preferences.value
+        return TurnServerConfig(
+            turnUrl = p.turnUrl,
+            username = p.turnUsername,
+            password = tokenStore.getSecret(TURN_PASS_KEY).orEmpty()
+        )
     }
 
     fun refreshDeviceRegistration() {
@@ -579,6 +808,7 @@ class MrConnectViewModel(
         viewModelScope.launch {
             repository.generatePairingCode(localDeviceId, localDeviceName, ttlMinutes = 5L)
                 .onSuccess { record ->
+                    triggerHaptic(HapticPattern.PAIRING_VERIFIED)
                     showBanner("Pairing code ${record.code} generated (expires in 5 min).", isError = false)
                     logLocal("PAIRING", "INFO", "Generated new 6-digit pairing code (TTL 5m).")
                 }
@@ -600,6 +830,39 @@ class MrConnectViewModel(
                     showBanner("Revoke failed: ${it.localizedMessage}", isError = true)
                 }
         }
+    }
+
+    fun buildHandshakeEnvelope(record: PairingCodeRecord): String? {
+        val uid = Firebase.auth.currentUser?.uid ?: return null
+        val expMs = record.expiresAt?.toDate()?.time ?: (System.currentTimeMillis() + 300_000L)
+        return runCatching {
+            EncryptedHandshakeCodec.createEnvelope(
+                code = record.code,
+                hostName = localDeviceName,
+                accountUid = uid,
+                expiresAtMs = expMs
+            )
+        }.getOrNull()
+    }
+
+    fun acceptEncryptedHandshakePayload(rawPayload: String, sourceLabel: String) {
+        val uid = Firebase.auth.currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            showBanner("Sign in with Google before accepting $sourceLabel handshake.", isError = true)
+            return
+        }
+        EncryptedHandshakeCodec.verifyAndExtract(rawPayload, uid)
+            .onSuccess { verified ->
+                logLocal("PAIRING", "INFO", "Verified $sourceLabel handshake for ${verified.hostName}.")
+                showBanner("$sourceLabel verified for ${verified.hostName} — requesting access...", isError = false)
+                requestSessionWithCode(verified.pairingCode)
+            }
+            .onFailure { err ->
+                triggerHaptic(HapticPattern.SECURITY_ALERT)
+                val msg = err.localizedMessage ?: "Invalid $sourceLabel handshake."
+                logLocal("SECURITY", "WARNING", "$sourceLabel verification failed: $msg")
+                showBanner(msg, isError = true)
+            }
     }
 
     fun requestSessionWithCode(code: String) {
@@ -625,9 +888,11 @@ class MrConnectViewModel(
             ).onSuccess { (session, rawToken) ->
                 tokenStore.putSecret("viewer_token_${session.id}", rawToken)
                 pairingRateLimiter.reset(localDeviceId)
+                triggerHaptic(HapticPattern.PAIRING_VERIFIED)
                 showBanner("Connection request sent. Waiting for host device approval.", isError = false)
                 logLocal("SESSION", "INFO", "Requested consent session with ${session.hostDeviceName}.")
             }.onFailure {
+                triggerHaptic(HapticPattern.SECURITY_ALERT)
                 showBanner(it.localizedMessage ?: "Pairing failed.", isError = true)
                 logLocal("SESSION", "WARNING", "Pairing request rejected: ${it.message}")
             }
@@ -642,6 +907,7 @@ class MrConnectViewModel(
             repository.updateSessionConsent(sessionId, status, localDeviceId)
                 .onSuccess {
                     if (approve) {
+                        triggerHaptic(HapticPattern.STREAM_CONNECTED)
                         if (hostShareState.value.active) {
                             activeHostSessionId = sessionId
                             ScreenShareRuntimeHolder.update {
@@ -653,6 +919,7 @@ class MrConnectViewModel(
                             showBanner("Approved! Now tap 'Start Screen Sharing' to stream on any network.", isError = false)
                         }
                     } else {
+                        triggerHaptic(HapticPattern.SECURITY_ALERT)
                         showBanner("Connection request denied.", isError = false)
                     }
                     logLocal("SESSION", "SECURITY", "Host ${if (approve) "approved" else "denied"} session $sessionId.")
@@ -696,6 +963,7 @@ class MrConnectViewModel(
         stopViewerPresenceHeartbeat()
         activeViewerPresenceSessionId = sessionId
         startIceObserver(sessionId)
+        startArAnnotationObserver(sessionId)
 
         viewerPresenceJob = viewModelScope.launch {
             while (isActive) {
@@ -770,6 +1038,10 @@ class MrConnectViewModel(
                         else -> ConnectionQuality.POOR
                     }
 
+                    val wasConnected = _viewerState.value.connected
+                    if (!wasConnected) {
+                        triggerHaptic(HapticPattern.STREAM_CONNECTED)
+                    }
                     _viewerState.value = ViewerRuntimeState(
                         connected = true,
                         connecting = false,
@@ -785,6 +1057,11 @@ class MrConnectViewModel(
                         quality = quality,
                         statusMessage = "Live via Cloud Relay — works across different networks",
                         lastError = null
+                    )
+                    recordTelemetrySample(
+                        fps = currentFps.coerceAtLeast(1),
+                        latencyMs = approxLatency,
+                        bitrateKbps = currentKbps
                     )
                 }
         }
@@ -844,7 +1121,17 @@ class MrConnectViewModel(
                 var reachedConnected = false
                 lanClient.connectAndStream(cleanEndpoint, cleanToken, sessionId)
                     .collect { state ->
-                        if (state.connected) reachedConnected = true
+                        if (state.connected) {
+                            if (!reachedConnected) {
+                                triggerHaptic(HapticPattern.STREAM_CONNECTED)
+                            }
+                            reachedConnected = true
+                            recordTelemetrySample(
+                                fps = state.measuredFps,
+                                latencyMs = state.latencyMs,
+                                bitrateKbps = state.bitrateKbps
+                            )
+                        }
                         _viewerState.value = state.copy(
                             transportModeLabel = "LAN TURBO · AES-256-GCM",
                             isEncryptedLan = true,
@@ -873,13 +1160,42 @@ class MrConnectViewModel(
         _viewerState.value = _viewerState.value.copy(viewerAudioMuted = next)
     }
 
+    fun startLanDiscovery() {
+        nsdDiscovery.startDiscovery(excludeDeviceId = localDeviceId)
+        logLocal("LAN_NSD", "INFO", "Started mDNS/NSD discovery on local Wi-Fi.")
+    }
+
+    fun stopLanDiscovery() {
+        nsdDiscovery.stopDiscovery()
+    }
+
     fun disconnectViewerStream() {
         lastDisconnectedSessionId = _viewerState.value.sessionId
+        activeWebRtcSessionId = null
+        webRtcEngine.close()
         stopViewerPresenceHeartbeat()
+        stopArAnnotationObserver()
         viewerStreamJob?.cancel()
         viewerStreamJob = null
+        _telemetryHistory.value = emptyList()
         _viewerState.value = ViewerRuntimeState(statusMessage = "Disconnected — tap Watch Live to reconnect anytime")
         logLocal("VIEWER", "INFO", "Viewer disconnected from stream.")
+    }
+
+    private fun recordTelemetrySample(fps: Int, latencyMs: Int, bitrateKbps: Int) {
+        val sample = TelemetrySample(
+            fps = fps.coerceIn(0, 120),
+            latencyMs = latencyMs.coerceIn(0, 15_000),
+            bitrateKbps = bitrateKbps.coerceAtLeast(0)
+        )
+        _telemetryHistory.value = (_telemetryHistory.value + sample).takeLast(24)
+    }
+
+    private fun readBatteryPercent(): Int {
+        return runCatching {
+            val bm = appContext.getSystemService(android.os.BatteryManager::class.java)
+            bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 1..100 } ?: -1
+        }.getOrDefault(-1)
     }
 
     fun runAiDiagnosticsAudit() {
@@ -980,7 +1296,9 @@ class MrConnectViewModel(
             context = appContext,
             quality = p.qualityPreset,
             targetFps = p.targetFps,
-            audioEnabled = p.audioSharingEnabled
+            audioEnabled = p.audioSharingEnabled,
+            hardwareCodecEnabled = p.hardwareCodecEnabled,
+            adaptiveBitrateEnabled = p.adaptiveBitrateEnabled
         )
         runCatching { appContext.startService(intent) }
     }
@@ -1048,6 +1366,49 @@ class MrConnectViewModel(
     }
     fun setLauncherIconPreset(preset: LauncherIconPreset) = viewModelScope.launch { prefsRepo.setLauncherIconPreset(preset) }
     fun setCustomBadgeUri(uri: String?) = viewModelScope.launch { prefsRepo.setCustomBadgeUri(uri) }
+    fun setHardwareCodecEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setHardwareCodecEnabled(enabled)
+        pushLiveConfigToCaptureService()
+        showBanner(
+            if (enabled) "Hardware H.264 MediaCodec enabled for LAN streams."
+            else "Switched LAN codec to compatibility JPEG mode.",
+            isError = false
+        )
+    }
+    fun setAdaptiveBitrateEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAdaptiveBitrateEnabled(enabled)
+        pushLiveConfigToCaptureService()
+        showBanner(
+            if (enabled) "Adaptive Bitrate (ABR) Auto-Scaler ON — adjusts resolution & FPS dynamically."
+            else "ABR Auto-Scaler OFF — locked to manual quality preset.",
+            isError = false
+        )
+    }
+    fun setGyroParallaxEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setGyroParallaxEnabled(enabled)
+    }
+    fun setMatrixGlyphStyle(style: MatrixGlyphStyle) = viewModelScope.launch {
+        prefsRepo.setMatrixGlyphStyle(style)
+    }
+    fun setMatrixSpeedMultiplier(multiplier: Float) = viewModelScope.launch {
+        prefsRepo.setMatrixSpeedMultiplier(multiplier)
+    }
+    fun setMatrixDensityMultiplier(multiplier: Float) = viewModelScope.launch {
+        prefsRepo.setMatrixDensityMultiplier(multiplier)
+    }
+    fun setAgslShadersEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAgslShadersEnabled(enabled)
+    }
+    fun setHapticsEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setHapticsEnabled(enabled)
+        if (enabled) {
+            hapticEngine.play(HapticPattern.LASER_PING, enabled = true)
+        }
+    }
+
+    fun triggerHaptic(pattern: HapticPattern) {
+        hapticEngine.play(pattern, enabled = preferences.value.hapticsEnabled)
+    }
 
     // --- Salted SHA-256 PIN App Lock (Stored in Android Keystore SecureTokenStore) ---
 
@@ -1064,6 +1425,7 @@ class MrConnectViewModel(
         _hasPinConfigured.value = true
         _isAppLocked.value = false
         viewModelScope.launch { prefsRepo.setAppLockEnabled(true) }
+        triggerHaptic(HapticPattern.PAIRING_VERIFIED)
         showBanner("App PIN Lock enabled & protected with Android Keystore.", isError = false)
         logLocal("SECURITY", "INFO", "App PIN Lock configured.")
         return true
@@ -1083,6 +1445,7 @@ class MrConnectViewModel(
     fun verifyAppPin(pin: String): String? {
         if (!pinRateLimiter.allowAttempt("app_pin")) {
             val wait = pinRateLimiter.remainingCooldownSeconds("app_pin")
+            triggerHaptic(HapticPattern.SECURITY_ALERT)
             return "Too many tries. Wait ${wait}s."
         }
         val salt = tokenStore.getSecret(PIN_SALT_KEY) ?: return "PIN not configured."
@@ -1091,8 +1454,10 @@ class MrConnectViewModel(
         return if (CryptoUtils.constantTimeEquals(actualHash, expectedHash)) {
             pinRateLimiter.reset("app_pin")
             _isAppLocked.value = false
+            triggerHaptic(HapticPattern.PAIRING_VERIFIED)
             null
         } else {
+            triggerHaptic(HapticPattern.SECURITY_ALERT)
             "Incorrect PIN. Try again."
         }
     }
@@ -1104,7 +1469,11 @@ class MrConnectViewModel(
     }
 
     fun prepareForSignOut() {
+        activeWebRtcSessionId = null
+        webRtcEngine.close()
+        nsdDiscovery.stopDiscovery()
         stopViewerPresenceHeartbeat()
+        stopArAnnotationObserver()
         hostPresenceObserverJob?.cancel()
         iceObserverJob?.cancel()
         cloudObserversJob?.cancel()
@@ -1170,6 +1539,7 @@ class MrConnectViewModel(
 
     override fun onCleared() {
         stopViewerPresenceHeartbeat()
+        stopArAnnotationObserver()
         hostPresenceObserverJob?.cancel()
         iceObserverJob?.cancel()
         cloudObserversJob?.cancel()
@@ -1183,6 +1553,8 @@ class MrConnectViewModel(
             val cm = appContext.getSystemService(ConnectivityManager::class.java)
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
+        nsdDiscovery.release()
+        webRtcEngine.release()
         super.onCleared()
     }
 
@@ -1190,5 +1562,6 @@ class MrConnectViewModel(
         private const val CLOUD_LOGS_PAGE_SIZE = 20L
         private const val PIN_SALT_KEY = "app_lock_pin_salt_v1"
         private const val PIN_HASH_KEY = "app_lock_pin_hash_v1"
+        private const val TURN_PASS_KEY = "webrtc_turn_password_v1"
     }
 }

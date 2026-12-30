@@ -76,6 +76,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.EncryptedHandshakeCodec
 import com.example.core.FeatureInfoCatalog
 import com.example.core.FeatureInfoSpec
 import com.example.core.PermissionCardModel
@@ -85,11 +86,14 @@ import com.example.data.model.PairingCodeRecord
 import com.example.data.model.PairingCodeStatus
 import com.example.data.model.ScreenSession
 import com.example.data.model.SessionStatus
+import com.example.streaming.ArAnnotationCanvas
+import com.example.streaming.ArToolMode
 import com.example.ui.CloudUiState
 import com.example.ui.MrConnectViewModel
 import com.example.ui.components.DropletInfoButton
 import com.example.ui.components.GlassStatusPill
 import com.example.ui.components.LiquidGlassCard
+import com.example.ui.components.TelemetryHudOverlay
 import com.example.ui.theme.LocalGlassPalette
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusInfo
@@ -119,6 +123,11 @@ fun GiveAccessScreen(
     val signalingStatus by viewModel.signalingStatus.collectAsStateWithLifecycle()
     val networkLabel by viewModel.networkLabel.collectAsStateWithLifecycle()
     val networkOnline by viewModel.networkOnline.collectAsStateWithLifecycle()
+    val arAnnotations by viewModel.arAnnotations.collectAsStateWithLifecycle()
+    val telemetryHistory by viewModel.telemetryHistory.collectAsStateWithLifecycle()
+    val batteryPercent by viewModel.localBatteryPercent.collectAsStateWithLifecycle()
+    val webRtcDiag by viewModel.webRtcDiagnostics.collectAsStateWithLifecycle()
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val user = Firebase.auth.currentUser
 
     var showConsentExplanation by remember { mutableStateOf(false) }
@@ -335,6 +344,14 @@ fun GiveAccessScreen(
                             text = shareState.orientationLabel,
                             color = palette.accentSecondary
                         )
+                        GlassStatusPill(
+                            text = shareState.codecLabel,
+                            color = palette.accent
+                        )
+                        GlassStatusPill(
+                            text = shareState.abrTierLabel,
+                            color = StatusInfo
+                        )
                         if (shareState.overlayActive) {
                             GlassStatusPill(text = "OVERLAY ON", color = StatusSuccess)
                         }
@@ -500,16 +517,59 @@ fun GiveAccessScreen(
 
                     shareState.lastFramePreview?.takeIf { !it.isRecycled }?.let { bmp ->
                         Spacer(Modifier.height(10.dp))
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Active local MediaProjection capture thumbnail",
-                            contentScale = ContentScale.Fit,
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(160.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .border(1.dp, StatusError.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                        )
+                        ) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Active local MediaProjection capture thumbnail",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            ArAnnotationCanvas(
+                                payload = arAnnotations,
+                                toolMode = ArToolMode.OFF,
+                                penColorHex = 0xFF00FF88L,
+                                interactive = false,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            if (prefs.diagnosticsOverlay && telemetryHistory.isNotEmpty()) {
+                                TelemetryHudOverlay(
+                                    samples = telemetryHistory,
+                                    codecLabel = shareState.codecLabel,
+                                    abrTierLabel = shareState.abrTierLabel,
+                                    iceStatusLabel = webRtcDiag.iceConnectionState,
+                                    batteryPercent = batteryPercent,
+                                    compact = true,
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(6.dp)
+                                )
+                            }
+                        }
+                        if (arAnnotations.strokes.isNotEmpty() || arAnnotations.laserActive) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "AR Overlay Active (${arAnnotations.strokes.size} strokes)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.accent
+                                )
+                                TextButton(
+                                    onClick = { viewModel.clearArAnnotations() },
+                                    modifier = Modifier.testTag("host_clear_ar_button")
+                                ) {
+                                    Text("Clear AR", style = MaterialTheme.typography.labelSmall, color = StatusWarning)
+                                }
+                            }
+                        }
                     }
 
                     Spacer(Modifier.height(12.dp))
@@ -579,8 +639,12 @@ fun GiveAccessScreen(
                 val latestCode = activeCodes.firstOrNull()
                 AnimatedVisibility(visible = latestCode != null) {
                     latestCode?.let { record ->
+                        val handshakeEnvelope = remember(record.code, viewModel.localDeviceName, user?.uid) {
+                            viewModel.buildHandshakeEnvelope(record)
+                        }
                         PairingCodeDisplay(
                             record = record,
+                            handshakeEnvelope = handshakeEnvelope,
                             nowMs = nowMs,
                             onCopy = {
                                 copyToClipboard(context, "MR Connect Pairing Code", record.code)
@@ -809,6 +873,7 @@ private fun IncomingRequestCard(
 @Composable
 private fun PairingCodeDisplay(
     record: PairingCodeRecord,
+    handshakeEnvelope: String?,
     nowMs: Long,
     onCopy: () -> Unit,
     onRevoke: () -> Unit
@@ -817,6 +882,9 @@ private fun PairingCodeDisplay(
     val expiresAtMs = record.expiresAt?.toDate()?.time ?: (nowMs + 300_000L)
     val remainingSec = ((expiresAtMs - nowMs) / 1000L).coerceAtLeast(0L)
     val formatted = "%02d:%02d".format(remainingSec / 60L, remainingSec % 60L)
+    val qrBitmap = remember(handshakeEnvelope) {
+        handshakeEnvelope?.let { EncryptedHandshakeCodec.renderQrBitmap(it, sizePx = 380) }
+    }
 
     Column(
         modifier = Modifier
@@ -842,6 +910,25 @@ private fun PairingCodeDisplay(
             style = MaterialTheme.typography.labelSmall,
             color = if (remainingSec > 30L) MaterialTheme.colorScheme.onSurfaceVariant else StatusWarning
         )
+        if (qrBitmap != null && !qrBitmap.isRecycled) {
+            Spacer(Modifier.height(10.dp))
+            Image(
+                bitmap = qrBitmap.asImageBitmap(),
+                contentDescription = "Encrypted HMAC-SHA256 pairing QR code",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .size(164.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .border(1.2.dp, palette.accent.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .testTag("pairing_qr_image")
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "HMAC-SHA256 Encrypted QR • NFC NDEF Ready",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accentSecondary
+            )
+        }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = onCopy, modifier = Modifier.testTag("copy_pairing_code_button")) {

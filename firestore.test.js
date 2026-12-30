@@ -502,3 +502,45 @@ test("Optimized bounded/filtered Kotlin queries and cursor pagination succeed fo
   );
 });
 
+test("AR laser & drawing annotations enforce single 'live' doc and owner isolation", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bob = testEnv.authenticatedContext(BOB_UID).firestore();
+  const past = new Date(Date.now() - 2000);
+
+  const sessionRef = alice.collection("users").doc(ALICE_UID).collection("sessions").doc("ses-ar1");
+  await assertSucceeds(
+    sessionRef.set({
+      userId: ALICE_UID,
+      hostDeviceId: "mrc-host1",
+      hostDeviceName: "Host",
+      status: "STREAMING",
+      resolution: "720p",
+      targetFps: 24,
+      actualFps: 0,
+      bitrateKbps: 0,
+      latencyMs: 0,
+      connectionQuality: "GOOD",
+      transportMode: "CLOUD_RELAY",
+      sessionTokenHash: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  const liveRef = sessionRef.collection("annotations").doc("live");
+  const validPayload = {
+    userId: ALICE_UID,
+    senderDeviceId: "mrc-viewer1",
+    payloadJson: JSON.stringify({ lx: 0.5, ly: 0.5, la: true, s: [] }),
+    updatedAt: past,
+  };
+
+  await assertSucceeds(liveRef.set(validPayload));
+  await assertSucceeds(liveRef.get());
+  await assertFails(sessionRef.collection("annotations").doc("other").set(validPayload));
+  await assertFails(bob.collection("users").doc(ALICE_UID).collection("sessions").doc("ses-ar1").collection("annotations").doc("live").get());
+  await assertFails(bob.collection("users").doc(ALICE_UID).collection("sessions").doc("ses-ar1").collection("annotations").doc("live").set(validPayload));
+  await assertSucceeds(liveRef.delete());
+});
+
+

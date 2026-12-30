@@ -1,6 +1,11 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.nfc.NfcAdapter
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -39,6 +44,8 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Nfc
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.Button
@@ -67,12 +74,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.FeatureInfoCatalog
@@ -80,11 +91,15 @@ import com.example.core.FeatureInfoSpec
 import com.example.data.model.ConnectionQuality
 import com.example.data.model.ScreenSession
 import com.example.data.model.SessionStatus
+import com.example.streaming.ArAnnotationCanvas
+import com.example.streaming.ArToolMode
 import com.example.ui.CloudUiState
 import com.example.ui.MrConnectViewModel
 import com.example.ui.components.DropletInfoButton
 import com.example.ui.components.GlassStatusPill
 import com.example.ui.components.LiquidGlassCard
+import com.example.ui.components.QrHandshakeScannerDialog
+import com.example.ui.components.TelemetryHudOverlay
 import com.example.ui.theme.LocalGlassPalette
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusInfo
@@ -105,15 +120,39 @@ fun TakeAccessScreen(
     val devicesState by viewModel.devicesState.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val signalingStatus by viewModel.signalingStatus.collectAsStateWithLifecycle()
+    val discoveredLanHosts by viewModel.discoveredLanHosts.collectAsStateWithLifecycle()
+    val isScanningLan by viewModel.isScanningLan.collectAsStateWithLifecycle()
+    val arAnnotations by viewModel.arAnnotations.collectAsStateWithLifecycle()
+    val arToolMode by viewModel.arToolMode.collectAsStateWithLifecycle()
+    val arPenColorHex by viewModel.arPenColorHex.collectAsStateWithLifecycle()
+    val telemetryHistory by viewModel.telemetryHistory.collectAsStateWithLifecycle()
+    val batteryPercent by viewModel.localBatteryPercent.collectAsStateWithLifecycle()
+    val webRtcDiag by viewModel.webRtcDiagnostics.collectAsStateWithLifecycle()
+    val hostShare by viewModel.hostShareState.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
     var pairingInput by remember { mutableStateOf("") }
     var lanEndpointInput by remember { mutableStateOf("") }
     var lanTokenInput by remember { mutableStateOf("") }
     var showLanTurbo by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
     var zoomScale by remember { mutableStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showQrScanner = true
+        } else {
+            viewModel.showBanner("Camera permission required to scan Encrypted QR code.", true)
+        }
+    }
+    val hasNfc = remember {
+        runCatching { NfcAdapter.getDefaultAdapter(context) != null }.getOrDefault(false)
+    }
 
     LaunchedEffect(viewerState.connected) {
         if (!viewerState.connected) return@LaunchedEffect
@@ -180,12 +219,41 @@ fun TakeAccessScreen(
                             translationY = panOffset.y
                         }
                 )
+                ArAnnotationCanvas(
+                    payload = arAnnotations,
+                    toolMode = arToolMode,
+                    penColorHex = arPenColorHex,
+                    interactive = true,
+                    onLaserUpdate = { nx, ny, active -> viewModel.updateArLaser(nx, ny, active) },
+                    onStrokeCommit = { stroke -> viewModel.addArStroke(stroke) },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = panOffset.x
+                            translationY = panOffset.y
+                        }
+                )
             } else {
                 Text(
                     text = "Awaiting first frame from host...",
                     style = MaterialTheme.typography.bodyLarge,
                     color = palette.accent,
                     modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            if (prefs.diagnosticsOverlay) {
+                TelemetryHudOverlay(
+                    samples = telemetryHistory,
+                    codecLabel = viewerState.codecLabel,
+                    abrTierLabel = hostShare.abrTierLabel,
+                    iceStatusLabel = "ICE: ${webRtcDiag.iceConnectionState} • STUN: ${webRtcDiag.publicMappedEndpoint ?: "Cloud Relay"}",
+                    batteryPercent = batteryPercent,
+                    compact = false,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(16.dp)
                 )
             }
             Row(
@@ -224,22 +292,51 @@ fun TakeAccessScreen(
                     Icon(Icons.Filled.CloseFullscreen, contentDescription = "Exit fullscreen", tint = Color.White)
                 }
             }
-            Button(
-                onClick = {
-                    zoomScale = 1f
-                    panOffset = Offset.Zero
-                    isFullscreen = false
-                    viewModel.disconnectViewerStream()
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(24.dp)
-                    .testTag("fullscreen_disconnect_button")
+                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Filled.LinkOff, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("Disconnect")
+                OutlinedButton(
+                    onClick = {
+                        viewModel.setArToolMode(
+                            when (arToolMode) {
+                                ArToolMode.OFF -> ArToolMode.LASER
+                                ArToolMode.LASER -> ArToolMode.DRAW
+                                ArToolMode.DRAW -> ArToolMode.OFF
+                            }
+                        )
+                    },
+                    modifier = Modifier.height(48.dp).testTag("fullscreen_ar_mode_button")
+                ) {
+                    Text(arToolMode.label, color = palette.accent)
+                }
+                if (arAnnotations.strokes.isNotEmpty() || arAnnotations.laserActive) {
+                    OutlinedButton(
+                        onClick = { viewModel.clearArAnnotations() },
+                        modifier = Modifier.height(48.dp).testTag("fullscreen_ar_clear_button")
+                    ) {
+                        Text("Clear AR", color = StatusWarning)
+                    }
+                }
+                Button(
+                    onClick = {
+                        zoomScale = 1f
+                        panOffset = Offset.Zero
+                        isFullscreen = false
+                        viewModel.disconnectViewerStream()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("fullscreen_disconnect_button")
+                ) {
+                    Icon(Icons.Filled.LinkOff, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Disconnect")
+                }
             }
         }
         return
@@ -317,7 +414,7 @@ fun TakeAccessScreen(
                         pulsing = viewerState.connected || viewerState.connecting
                     )
                     GlassStatusPill(
-                        text = viewerState.transportModeLabel,
+                        text = "${viewerState.transportModeLabel} • ${viewerState.codecLabel}",
                         color = if (viewerState.transportModeLabel.contains("CLOUD")) StatusSuccess else StatusInfo
                     )
                 }
@@ -340,6 +437,28 @@ fun TakeAccessScreen(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
+                        ArAnnotationCanvas(
+                            payload = arAnnotations,
+                            toolMode = arToolMode,
+                            penColorHex = arPenColorHex,
+                            interactive = true,
+                            onLaserUpdate = { nx, ny, active -> viewModel.updateArLaser(nx, ny, active) },
+                            onStrokeCommit = { stroke -> viewModel.addArStroke(stroke) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (prefs.diagnosticsOverlay) {
+                            TelemetryHudOverlay(
+                                samples = telemetryHistory,
+                                codecLabel = viewerState.codecLabel,
+                                abrTierLabel = hostShare.abrTierLabel,
+                                iceStatusLabel = webRtcDiag.iceConnectionState,
+                                batteryPercent = batteryPercent,
+                                compact = true,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                            )
+                        }
                     } else {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -425,6 +544,77 @@ fun TakeAccessScreen(
                     }
                 }
 
+                if (viewerState.connected) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ArToolMode.entries.forEach { mode ->
+                            val selected = arToolMode == mode
+                            Surface(
+                                onClick = { viewModel.setArToolMode(mode) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) palette.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.05f),
+                                border = BorderStroke(0.8.dp, if (selected) palette.accent else Color.White.copy(alpha = 0.14f)),
+                                modifier = Modifier.weight(1f).testTag("ar_mode_${mode.name.lowercase()}")
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) palette.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp)
+                                )
+                            }
+                        }
+                        if (arAnnotations.strokes.isNotEmpty() || arAnnotations.laserActive) {
+                            TextButton(
+                                onClick = { viewModel.clearArAnnotations() },
+                                modifier = Modifier.testTag("clear_ar_annotations_button")
+                            ) {
+                                Text("Clear", style = MaterialTheme.typography.labelSmall, color = StatusWarning)
+                            }
+                        }
+                    }
+                    if (arToolMode == ArToolMode.DRAW) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Pen:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            listOf(
+                                0xFF00FF88L to "Emerald green pen",
+                                0xFF00E5FFL to "Cyber cyan pen",
+                                0xFFFF2A6DL to "Neon rose pen",
+                                0xFFFFC107L to "Amber gold pen"
+                            ).forEach { (hex, desc) ->
+                                val chosen = arPenColorHex == hex
+                                IconButton(
+                                    onClick = { viewModel.setArPenColor(hex) },
+                                    modifier = Modifier
+                                        .semantics { contentDescription = desc }
+                                        .testTag("ar_color_${hex.toString(16)}")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(hex))
+                                            .border(
+                                                if (chosen) 2.dp else 0.8.dp,
+                                                if (chosen) Color.White else Color.White.copy(alpha = 0.25f),
+                                                RoundedCornerShape(8.dp)
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (viewerState.connected || viewerState.connecting) {
                     Spacer(Modifier.height(12.dp))
                     Button(
@@ -481,20 +671,60 @@ fun TakeAccessScreen(
                 )
 
                 Spacer(Modifier.height(10.dp))
-                Button(
-                    onClick = {
-                        viewModel.requestSessionWithCode(pairingInput)
-                        pairingInput = ""
-                    },
-                    enabled = pairingInput.length == 6,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("send_pairing_request_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Send Connection Request", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                    OutlinedButton(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                showQrScanner = true
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("scan_qr_pairing_button")
+                    ) {
+                        Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Scan QR", style = MaterialTheme.typography.labelLarge)
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.requestSessionWithCode(pairingInput)
+                            pairingInput = ""
+                        },
+                        enabled = pairingInput.length == 6,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .height(48.dp)
+                            .testTag("send_pairing_request_button")
+                    ) {
+                        Text("Pair Code", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Outlined.Nfc, contentDescription = null, tint = palette.accentSecondary, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = if (hasNfc) {
+                            "NFC Ready: Hold near host NDEF handshake tag or scan Encrypted QR."
+                        } else {
+                            "Encrypted QR Handshake active (HMAC-SHA256 verified)."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -603,11 +833,56 @@ fun TakeAccessScreen(
 
                 AnimatedVisibility(visible = showLanTurbo) {
                     Column(modifier = Modifier.padding(top = 10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isScanningLan) "Scanning local Wi-Fi (mDNS)..." else "Auto-Discover Same Wi-Fi Host",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accentSecondary
+                            )
+                            TextButton(
+                                onClick = {
+                                    if (isScanningLan) viewModel.stopLanDiscovery()
+                                    else viewModel.startLanDiscovery()
+                                },
+                                modifier = Modifier.testTag("scan_lan_nsd_button")
+                            ) {
+                                Icon(Icons.Outlined.Wifi, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isScanningLan) "Stop Scan" else "Scan Wi-Fi", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        if (discoveredLanHosts.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                                discoveredLanHosts.forEach { host ->
+                                    Surface(
+                                        onClick = { lanEndpointInput = host.endpoint },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = StatusSuccess.copy(alpha = 0.14f),
+                                        border = BorderStroke(0.8.dp, StatusSuccess.copy(alpha = 0.5f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(host.serviceName, style = MaterialTheme.typography.labelMedium, color = StatusSuccess)
+                                            Text(host.endpoint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         OutlinedTextField(
                             value = lanEndpointInput,
                             onValueChange = { lanEndpointInput = it },
                             label = { Text("Host Endpoint (e.g. 192.168.1.12:41234)") },
-                            supportingText = { Text("Give Access > Optional Direct LAN Turbo se copy karo") },
+                            supportingText = { Text("Tap a scanned host above or copy from Give Access") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -687,6 +962,16 @@ fun TakeAccessScreen(
                 }
             }
         }
+    }
+
+    if (showQrScanner) {
+        QrHandshakeScannerDialog(
+            onPayloadScanned = { payload ->
+                showQrScanner = false
+                viewModel.acceptEncryptedHandshakePayload(payload, "Encrypted QR")
+            },
+            onDismiss = { showQrScanner = false }
+        )
     }
 }
 

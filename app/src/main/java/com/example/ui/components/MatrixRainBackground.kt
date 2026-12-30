@@ -26,7 +26,21 @@ import kotlinx.coroutines.isActive
 import kotlin.math.max
 import kotlin.random.Random
 
-private const val MATRIX_GLYPHS = "01アイウエオカキクケコサシスセソタチツテトMRCONNECT><+=*"
+enum class MatrixGlyphStyle(val label: String, val glyphs: String) {
+    CLASSIC_KATAKANA("Katakana", "01アイウエオカキクケコサシスセソタチツテトMRCONNECT><+=*"),
+    BINARY("Binary 01", "01010110011011000101MR"),
+    DEVANAGARI("Devanagari", "अआइईउऊएऐओऔकखगघचछजझटठडढणतथदधनपफबभमयरलवशषसह०१२३४५६७८९"),
+    CYBER_HEX("Hex Code", "0123456789ABCDEF#*/+=-:<>[]")
+}
+
+object MatrixStudioMath {
+    fun clampSpeed(multiplier: Float): Float = multiplier.coerceIn(0.5f, 2.0f)
+    fun clampDensity(multiplier: Float): Float = multiplier.coerceIn(0.5f, 1.5f)
+    fun computeColumnCount(animationMode: AnimationMode, densityMultiplier: Float): Int {
+        if (animationMode == AnimationMode.OFF) return 0
+        return max(8, (36f * animationMode.columnDensity * clampDensity(densityMultiplier)).toInt())
+    }
+}
 
 private class RainColumn(
     var y: Float,
@@ -43,9 +57,14 @@ private class RainColumn(
 fun MatrixRainBackground(
     enabled: Boolean,
     animationMode: AnimationMode,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    glyphStyle: MatrixGlyphStyle = MatrixGlyphStyle.CLASSIC_KATAKANA,
+    speedMultiplier: Float = 1.0f,
+    densityMultiplier: Float = 1.0f,
+    agslShadersEnabled: Boolean = true
 ) {
     val palette = LocalGlassPalette.current
+    val tilt = LocalParallaxTilt.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var isResumed by remember { mutableStateOf(true) }
 
@@ -61,6 +80,9 @@ fun MatrixRainBackground(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val safeSpeed = MatrixStudioMath.clampSpeed(speedMultiplier)
+    val safeDensity = MatrixStudioMath.clampDensity(densityMultiplier)
+    val glyphs = glyphStyle.glyphs.ifEmpty { MatrixGlyphStyle.CLASSIC_KATAKANA.glyphs }
     val shouldAnimate = enabled && animationMode != AnimationMode.OFF && isResumed
     var frameTick by remember { mutableLongStateOf(0L) }
 
@@ -72,15 +94,15 @@ fun MatrixRainBackground(
         }
     }
 
-    val columns = remember(animationMode) {
+    val columns = remember(animationMode, safeDensity, glyphStyle) {
         val random = Random(42)
-        val count = max(12, (36 * animationMode.columnDensity).toInt())
+        val count = MatrixStudioMath.computeColumnCount(animationMode, safeDensity)
         List(count) {
             RainColumn(
                 y = random.nextFloat() * 1400f - 700f,
                 speed = 7f + random.nextFloat() * 11f,
                 trailLength = 8 + random.nextInt(10),
-                charOffset = random.nextInt(MATRIX_GLYPHS.length)
+                charOffset = random.nextInt(glyphs.length)
             )
         }
     }
@@ -93,15 +115,26 @@ fun MatrixRainBackground(
         }
     }
 
+    val backdropShaderState = rememberBackdropShaderState()
+    val fluidPhase = rememberFluidPhaseSeconds(
+        active = agslShadersEnabled && animationMode != AnimationMode.OFF && isResumed
+    )
+
     Canvas(modifier = modifier.fillMaxSize()) {
-        // Deep ambient obsidian gradient backdrop
+        // AGSL GPU fluid glass plasma backdrop on Android 13+ (gradient fallback on older APIs)
         drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    palette.background,
-                    palette.surfaceTop.copy(alpha = 0.55f),
-                    palette.background
-                )
+            brush = resolveBackdropBrushWithHolder(
+                shaderState = backdropShaderState,
+                width = size.width,
+                height = size.height,
+                timeSec = fluidPhase,
+                tiltX = tilt.rollX,
+                tiltY = tilt.pitchY,
+                accent = palette.accent,
+                secondary = palette.accentSecondary,
+                background = palette.background,
+                surfaceTop = palette.surfaceTop,
+                useAgsl = agslShadersEnabled
             )
         )
 
@@ -117,7 +150,7 @@ fun MatrixRainBackground(
             )
         )
 
-        if (!enabled || animationMode == AnimationMode.OFF) {
+        if (!enabled || animationMode == AnimationMode.OFF || columns.isEmpty()) {
             return@Canvas
         }
 
@@ -133,7 +166,7 @@ fun MatrixRainBackground(
             for (i in 0 until colCount) {
                 val col = columns[i]
                 if (shouldAnimate && tick > 0L) {
-                    col.y += col.speed
+                    col.y += col.speed * safeSpeed
                     if (col.y - col.trailLength * lineHeight > size.height) {
                         col.y = -((i % 5) * 80f + 40f)
                     }
@@ -142,8 +175,8 @@ fun MatrixRainBackground(
                 for (t in 0 until col.trailLength) {
                     val charY = col.y - t * lineHeight
                     if (charY < -lineHeight || charY > size.height + lineHeight) continue
-                    val idx = (col.charOffset + t + (tick / 5L).toInt() + i) % MATRIX_GLYPHS.length
-                    val ch = MATRIX_GLYPHS[idx].toString()
+                    val idx = ((col.charOffset + t + (tick / 5L).toInt() + i) % glyphs.length + glyphs.length) % glyphs.length
+                    val ch = glyphs[idx].toString()
                     if (t == 0) {
                         paint.color = headRgb
                     } else {
